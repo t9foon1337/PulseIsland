@@ -48,6 +48,12 @@ const TABS: [(Page, &str, &str); 6] = [
 ];
 const TAB_W: f32 = 420. / TABS.len() as f32;
 const TOOLS: [f32; 5] = [274., 309., 344., 379., 414.];
+pub(crate) const EFFECTS: [&str; 5] = ["Пульс", "Орбиты", "Волна", "Спокойный", "Выкл"];
+const EFFECT_X: [f32; EFFECTS.len() + 1] = [100., 156., 222., 278., 368., 416.];
+const EFFECT_Y: f32 = 255.;
+const FILL_X: f32 = 200.;
+const FILL_Y: f32 = 288.;
+const FILL_W: f32 = 160.;
 const HEART: &str = "\u{eb52}";
 const OUTLINE: &str = "\u{eb51}";
 
@@ -61,6 +67,14 @@ fn tool_at(x: f32, y: f32) -> Option<usize> {
 }
 fn tab_at(x: f32, y: f32) -> Option<usize> {
     ((10.0..430.).contains(&x) && (149.0..186.).contains(&y)).then(|| ((x - 10.) / TAB_W) as usize)
+}
+fn effect_at(x: f32, y: f32) -> Option<usize> {
+    if (y - EFFECT_Y).abs() > 15. {
+        return None;
+    }
+    EFFECT_X
+        .windows(2)
+        .position(|edge| (edge[0]..edge[1]).contains(&x))
 }
 fn enabled(page: Page, ready: bool) -> bool {
     ready || matches!(page, Page::Mixer | Page::Calendar | Page::Journal)
@@ -315,6 +329,7 @@ impl Motion {
         }
         let hot = match page {
             Page::Mixer if (199.0..481.).contains(&y) => Some(((y - 199.) / 47.) as usize),
+            Page::Settings => effect_at(x, y),
             Page::Wave => wheel_row(y, self.wheel).map(|i| i.rem_euclid(6) as usize),
             Page::Lists | Page::Tracks | Page::Queue => row(y),
             _ => None,
@@ -420,6 +435,7 @@ pub struct Island {
     thumbnails: HashMap<String, Option<Art>>,
     fetching: usize,
     save_error: bool,
+    effect_save_error: bool,
     mixer: system::Mixer,
     calendar: system::Calendar,
     journal: Journal,
@@ -488,6 +504,7 @@ impl Island {
             thumbnails: HashMap::new(),
             fetching: 0,
             save_error: false,
+            effect_save_error: false,
             shown: Page::Home,
             fade: 0.,
             tab_x: 0.,
@@ -563,9 +580,15 @@ impl Island {
     pub fn appearance(&mut self, effect: u32) {
         self.glass.pulse.effect = effect;
     }
-    pub fn preview_effect(&mut self) {
+    pub fn effect(&self) -> u32 {
+        self.glass.pulse.effect
+    }
+    pub fn effect_saved(&mut self, ok: bool) {
+        self.effect_save_error = !ok;
+    }
+    fn preview_effect(&mut self) {
         self.glass.pulse.preview();
-        self.preview = 2.2;
+        self.preview = if self.effect() == 4 { 0. } else { 2.2 };
     }
     pub fn can_tuck(&self) -> bool {
         self.open == 0.
@@ -1005,7 +1028,7 @@ impl Island {
             Some(Drag::System) => self.mixer.drag(x),
             Some(Drag::Seek) => self.seek = fraction(x, 64., 312.) * self.backend.duration,
             Some(Drag::Fill) => {
-                self.glass.fill = fraction(x, 28., 384.);
+                self.glass.fill = fraction(x, FILL_X, FILL_W);
                 self.glass.pulse.preview();
             }
             Some(Drag::Volume) => self.set_volume(volume(x)),
@@ -1133,10 +1156,6 @@ impl Island {
                 Page::Settings => {
                     if (199.0..235.).contains(&y) && (244.0..416.).contains(&x) {
                         self.settings_info = !self.settings_info;
-                    } else if !self.settings_info && (305.0..405.).contains(&y) {
-                        self.extras.settings_click(x, y);
-                    } else if !self.settings_info && (274.0..305.).contains(&y) {
-                        self.drag = Some(Drag::Fill);
                     } else if (427.0..469.).contains(&y) {
                         if x < 191. {
                             self.mode = Some(Mode::Pass);
@@ -1149,6 +1168,17 @@ impl Island {
                             }
                         } else {
                             self.quit = true;
+                        }
+                    } else if !self.settings_info {
+                        if let Some(i) = effect_at(x, y) {
+                            self.appearance(i as u32);
+                            self.preview_effect();
+                        } else if (y - FILL_Y).abs() <= 15.
+                            && (FILL_X - 8.0..FILL_X + FILL_W + 8.).contains(&x)
+                        {
+                            self.drag = Some(Drag::Fill);
+                        } else {
+                            self.extras.settings_click(x, y);
                         }
                     }
                 }
@@ -1635,17 +1665,29 @@ impl Island {
                         );
                     }
                 } else {
-                    c.text(0, 14., "Площадь цвета обложки", 24., 258., 307., SOFT);
+                    c.text(1, 13., "Анимация", 24., EFFECT_Y, 74., WHITE);
+                    for (i, label) in EFFECTS.into_iter().enumerate() {
+                        let x = EFFECT_X[i] + 1.;
+                        let w = EFFECT_X[i + 1] - x - 1.;
+                        let active = self.glass.pulse.effect == i as u32;
+                        let (fill, ink) = if active { (WHITE, INK) } else { (FOG, WHITE) };
+                        c.pill(x, EFFECT_Y - 12., w, 24., fill);
+                        if !active {
+                            c.glow(x, EFFECT_Y - 12., w, 24., anim.rows[i] * 0.7);
+                        }
+                        c.center(1, 13., label, x, EFFECT_Y, w, ink);
+                    }
+                    c.text(0, 13., "Площадь цвета обложки", 24., FILL_Y, 168., SOFT);
+                    bar(&mut c, FILL_X, FILL_Y, FILL_W, self.glass.fill, 1.);
                     c.center(
                         1,
-                        14.,
+                        13.,
                         &format!("{:.0}%", self.glass.fill * 100.),
-                        348.,
-                        258.,
-                        68.,
+                        368.,
+                        FILL_Y,
+                        48.,
                         WHITE,
                     );
-                    bar(&mut c, 28., 289., 384., self.glass.fill, 1.);
                     self.extras.settings(&mut c);
                 }
                 for (i, (x, w, t)) in [
@@ -1668,11 +1710,16 @@ impl Island {
                         if x == 194. && !b.ready { SUB } else { WHITE },
                     );
                 }
-                if self.save_error {
+                let effect_error = self.effect_save_error && !self.settings_info;
+                if self.save_error || effect_error {
                     c.center(
                         0,
                         12.,
-                        "Не удалось сохранить настройки",
+                        if effect_error {
+                            "Анимация не сохранена. Смените режим и верните нужный"
+                        } else {
+                            "Не удалось сохранить настройки"
+                        },
                         25.,
                         416.,
                         390.,
@@ -1910,6 +1957,44 @@ mod tests {
         assert!(app.page == Page::Journal);
         app.click(395., 167.);
         assert!(app.page == Page::Home);
+    }
+    #[test]
+    fn settings_preview_each_effect_while_paused_and_stop_on_off() {
+        let mut app = Island::with_backend(false, false, Backend::default(), 0.5);
+        app.open = 1.;
+        app.click(414., 27.);
+        app.shown = app.page;
+        app.fade = 1.;
+        app.extra = 1.;
+        app.appearance(4);
+        for (i, x) in [128., 189., 250., 323., 392.].into_iter().enumerate() {
+            assert!(!app.click(x, 255.));
+            assert_eq!(app.effect(), i as u32);
+            assert_eq!(app.glass.pulse.speed() > 0., i != 4);
+        }
+        assert!(!app.glass.pulse.moving());
+        assert_eq!(app.preview, 0.);
+        app.click(330., 217.);
+        app.click(128., 255.);
+        assert!(!app.click(200., 288.));
+        assert_eq!(app.effect(), 4);
+        assert_eq!(app.glass.fill, 0.5);
+        app.click(330., 217.);
+        assert!(!app.click(120., 288.));
+        assert!(app.click(200., 288.));
+        assert_eq!(app.glass.fill, 0.);
+        app.drag(360., 288.);
+        assert_eq!(app.glass.fill, 1.);
+    }
+    #[test]
+    fn effect_hits_exclude_header_fill_and_compact_controls() {
+        assert_eq!(effect_at(99., 255.), None);
+        assert_eq!(effect_at(100., 255.), Some(0));
+        assert_eq!(effect_at(156., 255.), Some(1));
+        assert_eq!(effect_at(416., 255.), None);
+        for y in [234., 273., 321.] {
+            assert_eq!(effect_at(330., y), None);
+        }
     }
     #[test]
     fn transient_cards_preserve_reminders_and_replace_stale_feedback() {

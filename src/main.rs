@@ -539,7 +539,6 @@ unsafe fn run() {
                 DispatchMessageW(&msg);
                 continue;
             }
-            let old_effect = tray.effect;
             if let Some(command) =
                 tray.handle(msg.message, msg.wParam, msg.lParam, mode == Mode::Pass)
             {
@@ -548,15 +547,7 @@ unsafe fn run() {
                     Quit => break 'window,
                     Changed => {
                         let now = Instant::now();
-                        if old_effect != tray.effect {
-                            app.appearance(tray.effect);
-                            if !app.playback().1 {
-                                app.preview_effect();
-                            }
-                            dock.hold = now + Duration::from_secs(2);
-                        } else {
-                            dock.hold = now + Duration::from_millis(750);
-                        }
+                        dock.hold = now + Duration::from_millis(750);
                         sample_at = now;
                     }
                     Interactive | Reveal | Settings => {
@@ -596,6 +587,10 @@ unsafe fn run() {
                 }
                 WM_LBUTTONDOWN => {
                     drag = app.click(x, y);
+                    let effect = app.effect();
+                    if effect != tray.effect {
+                        app.effect_saved(tray.set_effect(effect).is_ok());
+                    }
                     if drag {
                         SetCapture(hwnd);
                     }

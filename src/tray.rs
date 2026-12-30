@@ -65,7 +65,6 @@ const AUTO_HIDE: usize = 6;
 // A submenu occupies one block of 256 IDs; the low byte is the actual setting.
 const COMPACT: usize = 0x100;
 const EXPANDED: usize = 0x200;
-const EFFECT: usize = 0x300;
 const SCALES: &[(u32, *const u16)] = &[
     (80, w!("80 %")),
     (90, w!("90 %")),
@@ -73,13 +72,6 @@ const SCALES: &[(u32, *const u16)] = &[
     (110, w!("110 %")),
     (125, w!("125 %")),
     (150, w!("150 %")),
-];
-const EFFECTS: &[(u32, *const u16)] = &[
-    (0, w!("Пульс")),
-    (1, w!("Орбиты")),
-    (2, w!("Волна")),
-    (3, w!("Спокойный")),
-    (4, w!("Выключено")),
 ];
 
 fn prefs_path() -> io::Result<PathBuf> {
@@ -92,14 +84,19 @@ fn prefs_path() -> io::Result<PathBuf> {
 
 fn parse_prefs(text: &str) -> (u32, u32, u32, bool) {
     let mut fields = text.split_whitespace();
-    let mut read = |options: &[(u32, *const u16)], default| {
+    let mut scale = || {
         fields
             .next()
             .and_then(|s| s.parse().ok())
-            .filter(|n| options.iter().any(|(value, _)| value == n))
-            .unwrap_or(default)
+            .filter(|n| SCALES.iter().any(|(value, _)| value == n))
+            .unwrap_or(100)
     };
-    let (compact, expanded, effect) = (read(SCALES, 100), read(SCALES, 100), read(EFFECTS, 0));
+    let (compact, expanded) = (scale(), scale());
+    let effect = fields
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n < crate::ui::EFFECTS.len() as u32)
+        .unwrap_or(0);
     // Legacy files only have the two scales and effect. Opt out explicitly.
     (compact, expanded, effect, fields.next() != Some("0"))
 }
@@ -226,20 +223,13 @@ impl Tray {
             );
         }
         AppendMenuW(root, MF_SEPARATOR, 0, null());
-        for (title, group, options, current) in [
-            (
-                w!("Масштаб &свёрнутого островка"),
-                COMPACT,
-                SCALES,
-                self.compact,
-            ),
+        for (title, group, current) in [
+            (w!("Масштаб &свёрнутого островка"), COMPACT, self.compact),
             (
                 w!("Масштаб &развёрнутого островка"),
                 EXPANDED,
-                SCALES,
                 self.expanded,
             ),
-            (w!("&Анимация"), EFFECT, EFFECTS, self.effect),
         ] {
             let sub = CreatePopupMenu();
             if sub.is_null() {
@@ -249,13 +239,13 @@ impl Tray {
                 DestroyMenu(sub);
                 continue;
             }
-            for &(value, label) in options {
+            for &(value, label) in SCALES {
                 AppendMenuW(sub, MF_STRING, group | value as usize, label);
             }
             CheckMenuRadioItem(
                 sub,
-                group as u32 | options[0].0,
-                group as u32 | options[options.len() - 1].0,
+                group as u32 | SCALES[0].0,
+                group as u32 | SCALES[SCALES.len() - 1].0,
                 group as u32 | current,
                 MF_BYCOMMAND,
             );
@@ -323,20 +313,9 @@ impl Tray {
             0 if id == AUTO_HIDE => self.auto_hide = !self.auto_hide,
             COMPACT => self.compact = value,
             EXPANDED => self.expanded = value,
-            EFFECT => self.effect = value,
             _ => return None,
         }
-        let text = format!(
-            "{} {} {} {}\n",
-            self.compact,
-            self.expanded,
-            self.effect,
-            u8::from(self.auto_hide)
-        );
-        if prefs_path()
-            .and_then(|p| crate::player::write_atomic(&p, text.as_bytes()))
-            .is_err()
-        {
+        if self.save().is_err() {
             MessageBoxW(
                 self.hwnd,
                 w!("Настройки применены до перезапуска. Проверьте доступ к папке AppData и повторите выбор."),
@@ -345,6 +324,23 @@ impl Tray {
             );
         }
         Some(Command::Changed)
+    }
+
+    pub fn set_effect(&mut self, effect: u32) -> io::Result<()> {
+        self.effect = effect;
+        self.save()
+    }
+
+    fn save(&self) -> io::Result<()> {
+        let path = prefs_path()?;
+        let text = format!(
+            "{} {} {} {}\n",
+            self.compact,
+            self.expanded,
+            self.effect,
+            u8::from(self.auto_hide)
+        );
+        crate::player::write_atomic(&path, text.as_bytes())
     }
 }
 
@@ -419,6 +415,7 @@ mod tests {
     #[test]
     fn malformed_fields_do_not_shift_the_remaining_settings() {
         assert_eq!(parse_prefs("broken 150 4"), (100, 150, 4, true));
+        assert_eq!(parse_prefs("90 125 5 0"), (90, 125, 0, false));
         assert_eq!(parse_prefs("80 101 4294967296 0"), (80, 100, 0, false));
         assert_eq!(parse_prefs("125 90\r\n"), (125, 90, 0, true));
         assert_eq!(parse_prefs("110 80 3"), (110, 80, 3, true));
