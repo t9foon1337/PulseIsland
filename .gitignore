@@ -1,0 +1,10 @@
+/target/
+*.exe
+*.pdb
+*.bak
+.env
+.env.*
+/PulseIsland/
+/calendar.json
+/journal*.json
+/session*
