@@ -27,7 +27,7 @@ const INVALID: &str = "Файл не прошёл проверку. Скачай
 const RESTART: &str = "--pulse-restart";
 
 pub fn confirm(tag: &str) -> bool {
-    let prompt: Vec<u16> = format!("Скачать и установить Pulse Island {tag} с GitHub?\n\nПлеер перезапустится, воспроизведение остановится.")
+    let prompt: Vec<u16> = format!("Скачать и установить Pulse Island {tag} с GitHub?\n\nПлеер перезапустится и восстановит очередь и позицию трека.")
         .encode_utf16().chain([0]).collect();
     unsafe {
         MessageBoxW(

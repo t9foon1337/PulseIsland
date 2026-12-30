@@ -99,6 +99,9 @@ fn row(y: f32) -> Option<usize> {
         None
     }
 }
+fn queue_home_at(x: f32, y: f32) -> bool {
+    (295.0..416.).contains(&x) && (199.0..230.).contains(&y)
+}
 fn volume_hover(x: f32, y: f32) -> bool {
     (299.0..431.).contains(&x) && (92.0..143.).contains(&y)
 }
@@ -372,8 +375,9 @@ impl Motion {
         }
         moving |= ease(
             &mut self.action,
-            (198.0..235.).contains(&y)
-                && ((page == Page::Lists && x > 292.) || (page == Page::Tracks && x < 54.)),
+            page == Page::Queue && queue_home_at(x, y)
+                || (198.0..235.).contains(&y)
+                    && ((page == Page::Lists && x > 292.) || (page == Page::Tracks && x < 54.)),
             dt,
         );
         moving |= ease(
@@ -693,6 +697,24 @@ impl Island {
             });
         }
     }
+    fn queue_limit(&self) -> usize {
+        self.backend.queue().len().saturating_sub(5)
+    }
+    fn queue_home(&self) -> usize {
+        self.backend
+            .queue_index()
+            .saturating_sub(2)
+            .min(self.queue_limit())
+    }
+    fn queue_action(&self, y: f32) -> Option<Action> {
+        let i = self.queue_at + row(y)?;
+        self.backend.queue().get(i)?;
+        Some(if i == self.backend.queue_index() {
+            Action::Toggle
+        } else {
+            Action::Jump(i)
+        })
+    }
     fn fetch_thumbnails(&mut self) {
         if self.fetching >= 3 {
             return;
@@ -717,8 +739,9 @@ impl Island {
                     .tracks
                     .get(self.track_at + n)
                     .and_then(|t| t.cover.as_ref()),
+                Page::Queue if self.queue_at + n == b.queue_index() => continue,
                 Page::Queue => b
-                    .upcoming
+                    .queue()
                     .get(self.queue_at + n)
                     .and_then(|t| t.cover.as_ref()),
                 _ => return,
@@ -744,6 +767,9 @@ impl Island {
         }
     }
     pub fn tick(&mut self, dt: f32, mouse: (f32, f32), mode: Mode) -> u64 {
+        // Follow a growing wave at its tail, but don't move rows under a browsing pointer.
+        let queue_index = self.backend.queue_index();
+        let following = self.queue_at == self.queue_home();
         self.backend.tick();
         self.extras.tick(&mut self.backend, dt);
         self.preview = (self.preview - dt).max(0.);
@@ -761,7 +787,8 @@ impl Island {
             }
         }
         self.mouse = mouse;
-        if self.song.as_ref().map_or("", |t| &t.id) != self.backend.id {
+        let changed = self.song.as_ref().map_or("", |t| &t.id) != self.backend.id;
+        if changed {
             self.song = self.backend.track();
             self.last_art = self.art.take();
             self.motion.change = 1.;
@@ -771,7 +798,6 @@ impl Island {
             self.notice.clear();
             self.requested = false;
             self.captions = Captions::default();
-            self.queue_at = 0;
             if let Some(t) = &self.song {
                 if let Some(uri) = t.cover.clone() {
                     let id = t.id.clone();
@@ -794,9 +820,11 @@ impl Island {
         self.track_at = self
             .track_at
             .min(self.backend.tracks.len().saturating_sub(5));
-        self.queue_at = self
-            .queue_at
-            .min(self.backend.upcoming.len().saturating_sub(5));
+        self.queue_at = if following || changed || queue_index != self.backend.queue_index() {
+            self.queue_home()
+        } else {
+            self.queue_at.min(self.queue_limit())
+        };
         self.fetch_thumbnails();
         if self.page == Page::Text || self.extras.karaoke() {
             self.lyrics();
@@ -1051,8 +1079,8 @@ impl Island {
             Page::Queue => {
                 self.queue_at = self
                     .queue_at
-                    .saturating_add_signed(-d as isize)
-                    .min(self.backend.upcoming.len().saturating_sub(5))
+                    .saturating_add_signed(-(d as isize))
+                    .min(self.queue_limit())
             }
             Page::Tracks => {
                 self.track_at = self
@@ -1146,6 +1174,9 @@ impl Island {
                 if self.page == Page::Text && self.lines.is_empty() && self.notice != "Ищем текст…"
                 {
                     self.requested = false;
+                }
+                if self.page == Page::Queue {
+                    self.queue_at = self.queue_home();
                 }
                 if self.page == Page::Journal {
                     self.journal.home();
@@ -1250,12 +1281,10 @@ impl Island {
                     }
                 }
                 Page::Queue => {
-                    if let Some(i) = row(y)
-                        .map(|i| i + self.queue_at)
-                        .filter(|&i| i < self.backend.upcoming.len())
-                    {
-                        self.backend.action(Action::Jump(i));
-                        self.queue_at = 0;
+                    if queue_home_at(x, y) {
+                        self.queue_at = self.queue_home();
+                    } else if let Some(action) = self.queue_action(y) {
+                        self.backend.action(action);
                     }
                 }
                 Page::Text => {
@@ -1311,6 +1340,7 @@ impl Island {
         let (w, _) = self.size();
         let o = self.open.clamp(0., 1.);
         let b = &self.backend;
+        let browsing = self.shown == Page::Queue && self.queue_at != self.queue_home();
         let mut c = Canvas {
             buf,
             scale: s,
@@ -1784,7 +1814,7 @@ impl Island {
                 let (offset, count) = if lists {
                     (self.list_at, b.playlists.len())
                 } else if queue {
-                    (self.queue_at, b.upcoming.len())
+                    (self.queue_at, b.queue().len())
                 } else {
                     (self.track_at, b.tracks.len())
                 };
@@ -1795,19 +1825,14 @@ impl Island {
                     c.icon("\u{e72c}", 313., 214., 14., WHITE);
                     c.text(1, 13., "Обновить", 329., 214., 82., WHITE);
                 } else if queue {
-                    c.text(1, 18., "Дальше", 24., 214., 116., WHITE);
-                    let source = if b.wave {
-                        if b.wave_label.is_empty() {
-                            "Моя волна"
-                        } else {
-                            b.wave_label.as_str()
-                        }
-                    } else {
-                        b.current_list
-                            .and_then(|i| b.playlists.get(i))
-                            .map_or("", String::as_str)
-                    };
-                    c.text(0, 14., source, 140., 214., 266., SOFT);
+                    c.text(1, 18., "Очередь", 24., 214., 92., WHITE);
+                    let width = if browsing { 160. } else { 294. };
+                    c.text(0, 14., b.queue_title(), 122., 214., width, SOFT);
+                    if browsing {
+                        c.pill(295., 199., 121., 31., FOG);
+                        c.glow(295., 199., 121., 31., anim.action);
+                        c.center(1, 13., "К текущему", 295., 214., 121., WHITE);
+                    }
                 } else {
                     c.pill(18., 199., 31., 31., FOG);
                     c.glow(18., 199., 31., 31., anim.action);
@@ -1838,14 +1863,16 @@ impl Island {
                     let track = if lists {
                         None
                     } else if queue {
-                        b.upcoming.get(i)
+                        b.queue().get(i)
                     } else {
                         b.tracks.get(i)
                     };
                     let on = if lists {
                         b.current_list == Some(i)
+                    } else if queue {
+                        i == b.queue_index()
                     } else {
-                        !queue && b.current_list == b.opened && track.is_some_and(|t| t.id == b.id)
+                        b.current_list == b.opened && track.is_some_and(|t| t.id == b.id)
                     };
                     c.glow(
                         14.,
@@ -1865,6 +1892,11 @@ impl Island {
                     }
                     .and_then(|uri| self.thumbnails.get(uri))
                     .and_then(Option::as_ref);
+                    let art = if queue && on {
+                        self.art.as_ref().or(art)
+                    } else {
+                        art
+                    };
                     if art.is_some() {
                         c.art(art, 24. - hover, y - 18. - hover, 36. + 2. * hover);
                     } else if lists && i == 0 {
@@ -2049,6 +2081,66 @@ mod tests {
         assert!(app.page == Page::Journal);
         app.click(395., 167.);
         assert!(app.page == Page::Home);
+    }
+    #[test]
+    fn queue_centers_current_and_routes_absolute_rows_while_browsing() {
+        let tracks = || {
+            [
+                "Утро",
+                "Дорога",
+                "Высота",
+                "Огни",
+                "Ветер",
+                "Огни",
+                "Север",
+                "Море",
+                "Вечер",
+                "Город",
+                "Возвращение",
+            ]
+            .into_iter()
+            .map(|title| {
+                yamusic_core::api::parse_track(&serde_json::json!({
+                    "id": title, "title": title, "artists": [{"id": "1", "name": "Маяк"}],
+                    "durationMs": 180000
+                }))
+                .unwrap()
+            })
+            .collect()
+        };
+        let mut app = Island::with_backend(false, false, Backend::default(), 0.5);
+        app.backend.test_queue(tracks(), 5);
+        app.open = 1.;
+        app.pin = true;
+        app.click(185., 167.);
+        for _ in 0..50 {
+            app.tick(0.012, (185., 167.), Mode::Desktop);
+        }
+        assert!(app.shown == Page::Queue);
+        assert!(matches!(app.queue_action(260.), Some(Action::Jump(3))));
+        assert!(matches!(app.queue_action(356.), Some(Action::Toggle)));
+        assert!(matches!(app.queue_action(452.), Some(Action::Jump(7))));
+        let mut img = Pixmap::new(440, 490).unwrap();
+        app.paint(&mut img, 1., Mode::Desktop, [false; 2]);
+        // Only the current occurrence of «Огни» should carry the playback badge.
+        let badge = |y: u32| {
+            (y - 10..y + 10).any(|y| (332..412).any(|x| img.pixel(x, y).unwrap().alpha() > 180))
+        };
+        assert!(!badge(260) && badge(356));
+        app.scroll(20);
+        app.tick(0.012, (200., 260.), Mode::Desktop);
+        assert!(matches!(app.queue_action(260.), Some(Action::Jump(0))));
+        app.click(355., 214.);
+        assert!(matches!(app.queue_action(356.), Some(Action::Toggle)));
+        app.scroll(-20);
+        assert!(matches!(app.queue_action(452.), Some(Action::Jump(10))));
+        app.click(185., 167.);
+        app.click(185., 167.);
+        assert!(matches!(app.queue_action(356.), Some(Action::Toggle)));
+        app.scroll(2);
+        app.backend.test_queue(tracks(), 10);
+        app.tick(0.012, (200., 260.), Mode::Desktop);
+        assert!(matches!(app.queue_action(452.), Some(Action::Toggle)));
     }
     #[test]
     fn settings_preview_each_effect_while_paused_and_stop_on_off() {

@@ -1,3 +1,7 @@
+mod queue;
+mod snapshot;
+
+use queue::Queue;
 use std::{
     collections::HashSet,
     fs, io,
@@ -121,10 +125,13 @@ fn dpapi(input: &mut [u8], protect: bool) -> io::Result<Vec<u8>> {
 fn store(token: Option<auth::Token>) -> io::Result<()> {
     let path = config::dir().join("session.dpapi");
     let Some(token) = token else {
-        return match fs::remove_file(path) {
+        let remove = |path| match fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
         };
+        let session = remove(path);
+        let playback = remove(config::dir().join("playback.json"));
+        return session.and(playback);
     };
     let expires = token
         .expires_in
@@ -149,7 +156,12 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 enum Login {
     Empty,
     Code(auth::DeviceCode),
-    Account(Api, String, Option<auth::Token>),
+    Account(
+        Api,
+        String,
+        Option<auth::Token>,
+        Result<Option<(Queue, f32, bool)>>,
+    ),
 }
 
 fn connect(token: auth::Token, save: bool) -> Result<Login> {
@@ -161,7 +173,13 @@ fn connect(token: auth::Token, save: bool) -> Result<Login> {
             "Не удалось подтвердить вход. Войдите заново"
         }
     })?;
-    Ok(Login::Account(api, account.uid, save.then_some(token)))
+    let playback = snapshot::read(&config::dir().join("playback.json"), &account.uid);
+    Ok(Login::Account(
+        api,
+        account.uid,
+        save.then_some(token),
+        playback,
+    ))
 }
 
 fn restore() -> Result<Login> {
@@ -383,7 +401,10 @@ pub struct Backend {
     pub opened: Option<usize>,
     pub loading_list: bool,
     pub current_list: Option<usize>,
-    pub upcoming: Vec<Track>,
+    queue: Queue,
+    pending_jump: Option<usize>,
+    stay_paused: bool,
+    jump_target: Option<String>,
     pub liked: bool,
     pub wave: bool,
     pub wave_label: String,
@@ -467,6 +488,51 @@ impl Backend {
 
     pub fn track(&self) -> Option<Track> {
         self.current.clone()
+    }
+
+    pub fn queue(&self) -> &[Track] {
+        &self.queue.rows
+    }
+
+    pub fn queue_index(&self) -> usize {
+        self.queue.at
+    }
+
+    pub fn queue_title(&self) -> &str {
+        match &self.queue.source {
+            Source::List { title, .. } => title,
+            Source::Seed { title, header, .. } => {
+                if title.is_empty() {
+                    header
+                } else {
+                    title
+                }
+            }
+            Source::Wave => "Моя волна",
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_queue(&mut self, tracks: Vec<Track>, at: usize) {
+        self.ready = true;
+        self.wave = true;
+        self.id = tracks[at].id.clone();
+        self.current = Some(tracks[at].clone());
+        self.queue = Queue {
+            rows: tracks,
+            at,
+            ..Queue::default()
+        };
+    }
+
+    fn restore_queue(&mut self, queue: Queue, at: f32, playing: bool) {
+        let id = queue.rows[queue.at].id.clone();
+        let (command, jump) = queue.playback();
+        self.queue = queue;
+        self.pending_jump = jump;
+        self.begin_playback(command);
+        self.moment = Some((id, at));
+        self.stay_paused = !playing;
     }
 
     fn save(&self, request: Save) -> Job<()> {
@@ -620,8 +686,10 @@ impl Backend {
 
     fn cancel_replay(&mut self) {
         self.lookup = None;
+        self.stay_paused = false;
         if self.moment.take().is_some() {
             self.pending = None;
+            self.pending_jump = None;
             self.switching = None;
         }
     }
@@ -646,17 +714,20 @@ impl Backend {
         self.moment = Some((id, at));
     }
 
-    fn take_moment(&mut self) -> Option<f32> {
+    fn take_moment(&mut self) -> Option<(f32, bool)> {
         let (id, _) = self.moment.as_ref()?;
         if *id != self.id {
             self.moment = None;
+            self.stay_paused = false;
             self.notice("Трек изменился. Выберите момент заново");
             return None;
         }
         if self.loading {
             return None;
         }
-        self.moment.take().map(|(_, at)| at)
+        self.moment
+            .take()
+            .map(|(_, at)| (at, !std::mem::take(&mut self.stay_paused)))
     }
 
     fn seek(&mut self, seconds: f32) -> bool {
@@ -726,28 +797,44 @@ impl Backend {
     }
 
     fn jump(&mut self, index: usize) {
-        if self.pending.is_some() || self.switching.is_some() || index >= self.upcoming.len() {
+        if self.pending.is_some()
+            || self.switching.is_some()
+            || self.jump_target.is_some()
+            || index >= self.queue.rows.len()
+        {
             return;
         }
         if self.dirty.load(Ordering::Relaxed) {
-            let shown = std::mem::take(&mut self.upcoming);
+            let shown = self.queue.rows[index].clone();
             self.sample();
             if !self
-                .upcoming
+                .queue
+                .rows
                 .get(index)
-                .is_some_and(|t| t.id == shown[index].id && t.album_id == shown[index].album_id)
+                .is_some_and(|t| queue::same(t, &shown))
             {
                 self.notice("Очередь изменилась. Выберите трек заново");
                 return;
             }
         }
-        if let Some(player) = &self.player {
-            self.notice = None;
-            self.upcoming.clear();
-            player.send(Cmd::Jump(index));
-            player.send(Cmd::Resume);
-            self.requested_pause = Some(false);
+        let Some(player) = &self.player else { return };
+        self.notice = None;
+        let previous = self.queue.at;
+        self.queue.at = index;
+        self.jump_target = Some(self.queue.rows[index].id.clone());
+        if index > previous {
+            player.send(Cmd::Jump(index - previous - 1));
+        } else if index < previous {
+            // Prev rewinds the current song past 4 s. Rebuild once instead of
+            // issuing a burst of Prev commands that load every skipped track.
+            let (command, jump) = self.queue.playback();
+            player.send(command);
+            if let Some(i) = jump {
+                player.send(Cmd::Jump(i));
+            }
         }
+        player.send(Cmd::Resume);
+        self.requested_pause = Some(false);
     }
 
     fn apply_reactions(&mut self) {
@@ -917,7 +1004,11 @@ impl Backend {
             Action::Toggle if self.player.is_none() => self.start(Cmd::Wave(Source::Wave)),
             Action::Toggle | Action::Next | Action::Prev => {
                 if matches!(a, Action::Next | Action::Prev) {
-                    self.upcoming.clear();
+                    self.jump_target = None;
+                }
+                if matches!(a, Action::Prev) && self.queue.at > 0 && self.position <= 4.0 {
+                    self.jump(self.queue.at - 1);
+                    return;
                 }
                 self.notice = None;
                 if let Some(player) = &self.player {
@@ -943,6 +1034,13 @@ impl Backend {
     }
 
     fn start(&mut self, command: Cmd) {
+        self.queue.begin(&command);
+        self.pending_jump = None;
+        self.begin_playback(command);
+    }
+
+    fn begin_playback(&mut self, command: Cmd) {
+        self.jump_target = None;
         // Cmd::Login itself preloads a track, even paused. Only create the engine on Play.
         if self.player.is_none() {
             let Some(api) = &self.api else { return };
@@ -960,7 +1058,6 @@ impl Backend {
         if let Cmd::Wave(source) | Cmd::PlayList { source, .. } = &command {
             self.show_wave(source);
         }
-        self.upcoming.clear();
         self.pending = Some(command);
         self.dirty.store(true, Ordering::Relaxed);
     }
@@ -981,7 +1078,10 @@ impl Backend {
         self.last_reaction = None;
         self.reactions = None;
         self.current_list = None;
-        self.upcoming.clear();
+        self.queue = Queue::default();
+        self.pending_jump = None;
+        self.stay_paused = false;
+        self.jump_target = None;
         self.wave = false;
         self.wave_label.clear();
         self.liked = false;
@@ -1081,6 +1181,9 @@ impl Backend {
             };
             if !restored {
                 player.send(command);
+                if let Some(index) = self.pending_jump.take() {
+                    player.send(Cmd::Jump(index));
+                }
             }
             if wave && !restored && state.track.is_some() {
                 // Wave fetches asynchronously; discard the old paused track before Resume.
@@ -1104,6 +1207,8 @@ impl Backend {
                     // A failed single-track list can fall through to Wave before we
                     // ever observe its source. Don't wait for it or seek a successor.
                     self.moment = None;
+                    self.stay_paused = false;
+                    self.jump_target = None;
                     self.switching = None;
                     if self.requested_pause == Some(false) {
                         self.requested_pause = None;
@@ -1117,6 +1222,12 @@ impl Backend {
             }
         }
         self.observe_pause(state.paused);
+        if let Some(target) = &self.jump_target {
+            if state.track.as_ref().is_none_or(|t| t.id != *target) {
+                return;
+            }
+            self.jump_target = None;
+        }
         if self.switching.is_some()
             && self
                 .moment
@@ -1129,7 +1240,9 @@ impl Backend {
             return;
         }
         self.liked = liked;
-        self.upcoming = state.upcoming;
+        if let Some(track) = &state.track {
+            self.queue.observe(&state.source, track, state.upcoming);
+        }
         self.sampled = Some((Instant::now(), state.position));
         self.playing = state.playing;
         self.loading = state.loading || (!state.paused && state.track.is_none());
@@ -1144,16 +1257,18 @@ impl Backend {
         if self.pending_volume.is_none() {
             self.volume = state.volume;
         }
-        if self.id != state.track.as_ref().map_or("", |t| t.id.as_str()) {
+        if self.current.as_ref().map(|t| (&t.id, &t.album_id))
+            != state.track.as_ref().map(|t| (&t.id, &t.album_id))
+        {
             self.current = state.track;
             self.id.clear();
             if let Some(t) = &self.current {
                 self.id.push_str(&t.id);
             }
         }
-        if let Some(at) = self.take_moment() {
+        if let Some((at, resume)) = self.take_moment() {
             if self.seek(at) {
-                if let Some(player) = &self.player {
+                if let Some(player) = self.player.as_ref().filter(|_| resume) {
                     player.send(Cmd::Resume);
                     self.requested_pause = Some(false);
                 }
@@ -1175,7 +1290,7 @@ impl Backend {
                     self.cancel = Some(tx);
                     self.login = background(move || poll(device, cancel));
                 }
-                Ok(Login::Account(api, uid, save)) => {
+                Ok(Login::Account(api, uid, save, playback)) => {
                     if save.is_some() {
                         self.saving = self.save(Save::Session(save));
                     }
@@ -1187,6 +1302,13 @@ impl Backend {
                     self.covers.push(None);
                     self.keys.push(format!("{}:3", self.uid));
                     self.refresh();
+                    match playback {
+                        Ok(Some((queue, position, playing))) => {
+                            self.restore_queue(queue, position, playing)
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.notice(error),
+                    }
                 }
                 Err(error) => self.notice(error),
             }
@@ -1365,13 +1487,13 @@ mod tests {
         b.wave = true;
         b.position = 42.;
         b.current = Some(track("playing"));
-        b.upcoming.push(track("next"));
+        b.queue.rows.push(track("next"));
         b.pending = Some(Cmd::Wave(Source::Wave));
         b.notice("Сохранено");
         b.action(Action::Wave);
         assert!(matches!(b.pending, Some(Cmd::Wave(Source::Wave))));
         assert_eq!(b.position, 42.);
-        assert_eq!(b.upcoming[0].id, "next");
+        assert_eq!(b.queue()[0].id, "next");
         assert_eq!(b.current.as_ref().unwrap().id, "playing");
         assert_eq!(b.notice.unwrap().0, "Сохранено");
     }
@@ -1413,12 +1535,34 @@ mod tests {
         b.moment = Some((b.id.clone(), 42.5));
         assert_eq!(b.take_moment(), None);
         b.loading = false;
-        assert_eq!(b.take_moment(), Some(42.5));
+        assert_eq!(b.take_moment(), Some((42.5, true)));
         assert_eq!(b.take_moment(), None);
         b.moment = Some(("previous".into(), 17.0));
         assert_eq!(b.take_moment(), None);
         b.id = "previous".into();
         assert_eq!(b.take_moment(), None);
+    }
+
+    #[test]
+    fn restart_seeks_only_when_loaded_and_preserves_play_intent() {
+        for playing in [true, false] {
+            let mut b = Backend::default();
+            let queue = Queue {
+                rows: vec![track("past"), track("saved"), track("next")],
+                at: 1,
+                ..Queue::default()
+            };
+            b.restore_queue(queue, 42.75, playing);
+            b.id = "saved".into();
+            b.loading = true;
+            assert_eq!(b.take_moment(), None);
+            b.loading = false;
+            assert_eq!(b.take_moment(), Some((42.75, playing)));
+            assert_eq!(b.take_moment(), None);
+            assert_eq!(b.queue_index(), 1);
+            assert_eq!(b.queue()[0].id, "past");
+            assert_eq!(b.queue()[2].id, "next");
+        }
     }
 
     #[test]
@@ -1528,14 +1672,14 @@ mod tests {
         assert_eq!(b.take_reaction(), None);
         likes.send(Ok((track("new"), false))).unwrap();
         b.tick();
-        b.upcoming.push(track("next"));
+        b.queue.rows.push(track("next"));
         b.liked = true;
         b.wave = true;
         b.action(Action::Logout);
         assert_eq!(b.take_reaction(), None);
         assert!(likes.send(Ok((track("late"), true))).is_err());
         assert!(b.opened.is_none() && b.tracks.is_empty() && b.covers.is_empty());
-        assert!(!b.wave && !b.liked && b.upcoming.is_empty());
+        assert!(!b.wave && !b.liked && b.queue().is_empty());
     }
 
     #[test]
@@ -1557,8 +1701,35 @@ mod tests {
 impl Drop for Backend {
     fn drop(&mut self) {
         self.flush_volume();
+        if self.player.is_some()
+            && self.pending.is_none()
+            && self.switching.is_none()
+            && self.moment.is_none()
+        {
+            self.dirty.store(true, Ordering::Relaxed);
+            self.sample();
+            if !self.uid.is_empty()
+                && self.current.is_some()
+                && self.jump_target.is_none()
+                && !self.loading
+            {
+                let playing = !self.requested_pause.unwrap_or(!self.playing) && !self.sleep_pausing;
+                if let Err(error) = snapshot::save(
+                    &config::dir().join("playback.json"),
+                    &self.uid,
+                    &self.queue,
+                    self.position,
+                    playing,
+                ) {
+                    eprintln!("Не удалось сохранить очередь: {error}");
+                }
+            }
+        }
         if let Some(player) = self.player.take() {
             player.leave();
+        }
+        if let Some(done) = self.saving.take() {
+            let _ = done.recv_timeout(Duration::from_secs(2));
         }
         if let Some(done) = self.saving_volume.take() {
             let _ = done.recv_timeout(Duration::from_secs(2));
