@@ -69,6 +69,14 @@ impl Mode {
             0
         }
     }
+    fn allows_approach(self, in_game: bool, manual: Option<Self>, pointer: bool) -> bool {
+        // Automatic pass can show the compact pill without enabling hit testing.
+        if in_game {
+            pointer && (self == Self::Desktop || manual.is_none())
+        } else {
+            self == Self::Desktop
+        }
+    }
 }
 
 // Measure proximity from the resting pill, never its animated edge. Otherwise
@@ -403,6 +411,21 @@ unsafe fn foreground(hwnd: HWND, sw: i32, sh: i32) -> Option<(HWND, bool)> {
     Some((fg, full))
 }
 
+unsafe fn foreground_above(mut hwnd: HWND, fg: HWND) -> bool {
+    // Both windows can be topmost. Ignore unrelated overlays and bound the
+    // walk in case windows move or disappear while we traverse the Z-order.
+    for _ in 0..256 {
+        hwnd = GetWindow(hwnd, GW_HWNDPREV);
+        if hwnd.is_null() {
+            break;
+        }
+        if hwnd == fg {
+            return true;
+        }
+    }
+    false
+}
+
 fn scale(dpi: f32, screen: (i32, i32), compact: u32, expanded: u32, open: f32) -> f32 {
     let small = dpi * compact as f32 / 100.;
     let large = (dpi * expanded as f32 / 100.)
@@ -510,6 +533,7 @@ unsafe fn run() {
     let mut crop = 0;
     let mut manual = None;
     let mut in_game = false;
+    let mut hidden = false;
     let mut gesture = EdgeTap::default();
     let mut temporary = None;
     let mut mode = Mode::Desktop;
@@ -643,7 +667,9 @@ unsafe fn run() {
         let mut restore = false;
         if now >= check || requested.is_some() {
             if let Some((fg, full)) = foreground(hwnd, sw, sh) {
-                raise = !full && (fg != last_fg || in_game);
+                raise = fg != last_fg
+                    || full != in_game
+                    || (full && !hidden && now >= check && foreground_above(hwnd, fg));
                 last_fg = fg;
                 if full != in_game {
                     manual = None;
@@ -655,14 +681,14 @@ unsafe fn run() {
                 last_fg = null_mut();
             }
             // Win+D can hide, minimize, or demote a layered popup independently.
-            let iconic = IsIconic(hwnd) != 0;
+            let iconic = !hidden && IsIconic(hwnd) != 0;
             if iconic {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
-            restore = iconic || IsWindowVisible(hwnd) == 0;
+            restore = iconic || (IsWindowVisible(hwnd) == 0) != hidden;
             // While parked we skip normal presents. Explorer can also restore
             // a stale normal rectangle without changing either visibility flag.
-            if dock.tucked == 1. && !restore {
+            if !hidden && dock.tucked == 1. && !restore {
                 let mut rect: RECT = zeroed();
                 restore = GetWindowRect(hwnd, &mut rect) != 0
                     && (rect.left != pos.x
@@ -670,8 +696,7 @@ unsafe fn run() {
                         || rect.right - rect.left != img.width() as i32
                         || rect.bottom - rect.top != (img.height() - crop) as i32);
             }
-            raise |= !in_game
-                && (!last_fg.is_null() || GetForegroundWindow() == hwnd)
+            raise |= (!last_fg.is_null() || GetForegroundWindow() == hwnd)
                 && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0;
             check = now + Duration::from_millis(120);
         }
@@ -686,7 +711,8 @@ unsafe fn run() {
             cursor = POINT { x: -1, y: -1 };
         }
         let default = manual.unwrap_or(if in_game { Mode::Pass } else { Mode::Desktop });
-        let interactive = default == Mode::Pass && visible_pointer();
+        let pointer = (in_game || default == Mode::Pass) && visible_pointer();
+        let interactive = default == Mode::Pass && pointer;
         let edge = gesture.update(
             now,
             (cursor.x - sw / 2) as f32 / s,
@@ -732,6 +758,16 @@ unsafe fn run() {
                 app.collapse();
             }
             redraw = true;
+        }
+        // A locked game cursor should leave no handle, even with auto-hide off.
+        let hide = in_game && mode == Mode::Pass && !pointer;
+        if hide != hidden {
+            hidden = hide;
+            restore = true;
+            if hidden {
+                dock.hold = now;
+                dock.tucked = 1.;
+            }
         }
         if now >= next || redraw || restore || raise {
             let dt = now.duration_since(last).as_secs_f32().min(0.06);
@@ -795,9 +831,8 @@ unsafe fn run() {
                 }
                 img = Pixmap::new(w, h).unwrap();
             }
-            let near = mode == Mode::Desktop
+            let near = mode.allows_approach(in_game, manual, pointer)
                 && near_pill(cursor, sw, dpi, w, h)
-                && (!in_game || visible_pointer())
                 && [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
                     .iter()
                     .all(|&key| GetAsyncKeyState(key as i32) >= 0);
@@ -808,7 +843,7 @@ unsafe fn run() {
                 || previous_focus.is_some()
                 || temporary.is_some();
             let parked = dock.tucked == 1.;
-            let moving = dock.advance(now, dt, show);
+            let moving = !hidden && dock.advance(now, dt, show);
             let (top, clipped) = dock.placement(h, dpi);
             pos = POINT {
                 x: (sw - w as i32) / 2,
@@ -829,7 +864,7 @@ unsafe fn run() {
                 let _ = probe.try_send((rest, w, h, s, light));
                 sample_at = now + Duration::from_millis(200);
             }
-            if !parked || dock.tucked < 1. || resized || redraw || restore || raise {
+            if !hidden && (!parked || dock.tucked < 1. || resized || redraw || restore || raise) {
                 app.paint(&mut img, s, mode, light);
                 canvas.present(hwnd, pos, &img, clipped);
                 if resized || crop != clipped || restore {
@@ -838,8 +873,12 @@ unsafe fn run() {
                 }
             }
             if restore || raise {
-                // Reassert on transitions, not every frame: leave menus, other
-                // topmost tools and the fullscreen foreground alone.
+                // A cursor visibility change alone must not raise us over menus.
+                let display = if hidden {
+                    SWP_HIDEWINDOW
+                } else {
+                    SWP_SHOWWINDOW
+                };
                 let order = if !raise && (last_fg.is_null() || in_game) {
                     SWP_NOZORDER
                 } else {
@@ -852,14 +891,9 @@ unsafe fn run() {
                     0,
                     0,
                     0,
-                    SWP_NOACTIVATE
-                        | SWP_NOMOVE
-                        | SWP_NOSIZE
-                        | SWP_NOOWNERZORDER
-                        | SWP_SHOWWINDOW
-                        | order,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | display | order,
                 );
-                if restore {
+                if restore && !hidden {
                     blur_behind(hwnd);
                 }
             }
@@ -968,6 +1002,15 @@ mod tests {
         assert_ne!(pass.style() & WS_EX_TRANSPARENT, 0);
         assert_eq!(pass.next(), Mode::Desktop);
         assert_eq!(pass.next().style() & WS_EX_TRANSPARENT, 0);
+    }
+    #[test]
+    fn fullscreen_approach_peeks_only_in_automatic_pass_with_visible_cursor() {
+        let mode = Mode::Pass;
+        assert!(mode.allows_approach(true, None, true));
+        assert_ne!(mode.style() & WS_EX_TRANSPARENT, 0);
+        assert!(!mode.allows_approach(true, None, false));
+        assert!(!mode.allows_approach(true, Some(mode), true));
+        assert!(Mode::Desktop.allows_approach(false, None, false));
     }
     #[test]
     fn requires_two_distinct_top_edge_visits_with_visible_cursor() {
