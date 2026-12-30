@@ -3,6 +3,7 @@ mod captions;
 mod devices;
 mod discord;
 mod glass;
+mod install;
 mod journal;
 mod lyrics;
 mod media;
@@ -456,6 +457,7 @@ unsafe fn input_style(hwnd: HWND, mode: Mode, editing: bool) {
 }
 
 fn main() {
+    install::wait_for_previous();
     unsafe { run() }
 }
 unsafe fn run() {
@@ -781,6 +783,9 @@ unsafe fn run() {
                 (-999., -999.)
             };
             let delay = app.tick(dt, mouse, mode);
+            if app.quit {
+                break 'window;
+            }
             // Only a deliberate day click may take keyboard focus. A background
             // save must not reactivate our old window after the user Alt-Tabs.
             if let Some(editor) = app.note_editor() {

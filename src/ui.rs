@@ -1,4 +1,5 @@
 mod extras;
+mod updates;
 
 use crate::system;
 use crate::{captions::Captions, discord::Presence};
@@ -19,6 +20,7 @@ use std::{
     thread,
 };
 use tiny_skia::Pixmap;
+use updates::{Status, Updates};
 use windows_sys::{
     core::w,
     Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
@@ -51,6 +53,7 @@ const TOOLS: [f32; 5] = [274., 309., 344., 379., 414.];
 pub(crate) const EFFECTS: [&str; 5] = ["Пульс", "Орбиты", "Волна", "Спокойный", "Выкл"];
 const EFFECT_X: [f32; EFFECTS.len() + 1] = [100., 156., 222., 278., 368., 416.];
 const EFFECT_Y: f32 = 255.;
+const UPDATE_Y: f32 = 262.;
 const FILL_X: f32 = 200.;
 const FILL_Y: f32 = 288.;
 const FILL_W: f32 = 160.;
@@ -75,6 +78,9 @@ fn effect_at(x: f32, y: f32) -> Option<usize> {
     EFFECT_X
         .windows(2)
         .position(|edge| (edge[0]..edge[1]).contains(&x))
+}
+fn update_at(x: f32, y: f32, status: &Status) -> bool {
+    !status.busy() && (244.0..416.).contains(&x) && (UPDATE_Y - 16.0..UPDATE_Y + 16.).contains(&y)
 }
 fn enabled(page: Page, ready: bool) -> bool {
     ready || matches!(page, Page::Mixer | Page::Calendar | Page::Journal)
@@ -248,6 +254,7 @@ struct Motion {
     hint: Option<usize>,
     dwell: f32,
     details: f32,
+    update: f32,
     heart: f32,
     adding: bool,
     rows: [f32; 6],
@@ -444,6 +451,8 @@ pub struct Island {
     cards: Cards,
     preview: f32,
     settings_info: bool,
+    updates: Updates,
+    download_error_shown: bool,
     month: chrono::NaiveDate,
     fonts: Fonts,
     glass: Glass,
@@ -495,6 +504,7 @@ impl Island {
             .unwrap_or(0.52);
         let mut island = Self::with_backend(hotkey, pause_key, Backend::new(), fill);
         island.devices = Some(crate::devices::Devices::default());
+        island.updates.start();
         island
     }
     fn with_backend(hotkey: bool, pause_key: bool, backend: Backend, fill: f32) -> Self {
@@ -519,6 +529,8 @@ impl Island {
             cards: Cards::default(),
             preview: 0.,
             settings_info: false,
+            updates: Updates::default(),
+            download_error_shown: false,
             month: system::month(),
             backend,
             fonts: Fonts::new(),
@@ -617,7 +629,7 @@ impl Island {
         self.calendar.blur();
     }
     pub fn show_settings(&mut self) {
-        self.settings_info = false;
+        self.settings_info = self.updates.has_offer();
         self.page = Page::Settings;
         self.reveal();
     }
@@ -641,13 +653,22 @@ impl Island {
         self.page = Page::Home;
     }
     pub fn settings(&mut self) {
-        self.settings_info = false;
-        self.page = if self.page == Page::Settings {
-            Page::Home
+        if self.page == Page::Settings {
+            self.page = Page::Home;
+            self.reveal();
         } else {
-            Page::Settings
-        };
-        self.reveal();
+            self.show_settings();
+        }
+    }
+    fn update_click(&mut self) {
+        if self.updates.has_offer() {
+            self.updates.confirm_update();
+        } else {
+            self.updates.check();
+            if matches!(self.updates.status(), Status::Failed) {
+                self.cards.show("\u{e72c}", "Повторите проверку позже", 3.);
+            }
+        }
     }
     pub fn size(&self) -> (f32, f32) {
         let (w, h) = self.extras.size();
@@ -838,6 +859,19 @@ impl Island {
         if let Some(reminder) = self.calendar.take_reminder() {
             self.cards.show("bell", reminder, 5.);
         }
+        if let Some(version) = self.updates.tick() {
+            self.cards
+                .show("bell", format!("Обновление {version} · Настройки"), 5.);
+        }
+        match self.updates.status() {
+            Status::Restarting => self.quit = true,
+            Status::InstallFailed(_) if !self.download_error_shown => {
+                self.cards.show("bell", "Ошибка обновления · Настройки", 5.);
+                self.download_error_shown = true;
+            }
+            Status::Downloading => self.download_error_shown = false,
+            _ => {}
+        }
         let card_motion = self.cards.tick(dt);
         let goal = self.art.as_ref().map_or(glass::DEFAULT, |a| a.colors);
         for (c, target) in self.glass.colors.iter_mut().zip(goal) {
@@ -948,6 +982,13 @@ impl Island {
         moving |= ease(
             &mut self.motion.link,
             self.shown == Page::Text && x > 331. && (194.0..217.).contains(&y),
+            dt,
+        );
+        moving |= ease(
+            &mut self.motion.update,
+            self.shown == Page::Settings
+                && self.settings_info
+                && update_at(x, y, self.updates.status()),
             dt,
         );
         if self.motion.change == 0. {
@@ -1169,17 +1210,19 @@ impl Island {
                         } else {
                             self.quit = true;
                         }
-                    } else if !self.settings_info {
-                        if let Some(i) = effect_at(x, y) {
-                            self.appearance(i as u32);
-                            self.preview_effect();
-                        } else if (y - FILL_Y).abs() <= 15.
-                            && (FILL_X - 8.0..FILL_X + FILL_W + 8.).contains(&x)
-                        {
-                            self.drag = Some(Drag::Fill);
-                        } else {
-                            self.extras.settings_click(x, y);
+                    } else if self.settings_info {
+                        if update_at(x, y, self.updates.status()) {
+                            self.update_click();
                         }
+                    } else if let Some(i) = effect_at(x, y) {
+                        self.appearance(i as u32);
+                        self.preview_effect();
+                    } else if (y - FILL_Y).abs() <= 15.
+                        && (FILL_X - 8.0..FILL_X + FILL_W + 8.).contains(&x)
+                    {
+                        self.drag = Some(Drag::Fill);
+                    } else {
+                        self.extras.settings_click(x, y);
                     }
                 }
                 Page::Lists => {
@@ -1378,6 +1421,10 @@ impl Island {
             c.pill(399., 12., 30., 30., FOG);
         }
         c.icon("\u{e713}", TOOLS[4], 27., 18., WHITE);
+        if self.updates.has_offer() {
+            let dot = if c.light { 0xff1657bd } else { 0xffffd840 };
+            c.pill(421., 12., 7., 7., dot);
+        }
         if !b.ready {
             if b.code.is_empty() {
                 let z = anim.login[0] * 2.;
@@ -1631,22 +1678,26 @@ impl Island {
             Page::Journal => self.journal.paint(&mut c),
             Page::Settings => {
                 let (title, switch) = if self.settings_info {
-                    ("Связь и клавиши", "К оформлению")
+                    (
+                        concat!("Pulse Island ", env!("CARGO_PKG_VERSION")),
+                        "К оформлению",
+                    )
                 } else {
-                    ("Жидкое стекло", "Discord и клавиши")
+                    ("Жидкое стекло", "Обновления и клавиши")
                 };
                 c.text(1, 18., title, 24., 217., 212., WHITE);
                 c.pill(244., 201., 172., 32., FOG);
                 c.glow(244., 201., 172., 32., anim.details * 0.7);
                 c.center(1, 13., switch, 244., 217., 172., WHITE);
                 if self.settings_info {
-                    c.text(1, 15., "Discord", 24., 263., 86., WHITE);
-                    c.text(0, 14., self.rpc.status(), 114., 263., 302., SOFT);
-                    c.pill(24., 289., 392., 1., FOG);
+                    paint_updates(&mut c, self.updates.status(), anim.update);
+                    c.pill(24., 306., 392., 1., FOG);
+                    c.text(1, 15., "Discord", 24., 324., 86., WHITE);
+                    c.text(0, 14., self.rpc.status(), 114., 324., 302., SOFT);
                     for (y, key, label, ok) in [
-                        (322., "Ctrl + Alt + I", "Пропуск кликов", self.hotkey),
+                        (354., "Ctrl + Alt + I", "Пропуск кликов", self.hotkey),
                         (
-                            368.,
+                            389.,
                             "Ctrl + Alt + P",
                             "Пауза и продолжение",
                             self.pause_key,
@@ -1912,6 +1963,47 @@ impl Island {
         }
     }
 }
+fn paint_updates(c: &mut Canvas, status: &Status, hover: f32) {
+    let download;
+    let (label, hint) = match status {
+        Status::Idle | Status::Checking => (
+            if matches!(status, Status::Checking) {
+                "Проверяем…"
+            } else {
+                "Проверить"
+            },
+            "Автоматическая проверка при запуске и во время работы",
+        ),
+        Status::Current => ("Проверить", "Установлена последняя версия Pulse Island"),
+        Status::Failed => (
+            "Повторить",
+            "Не удалось проверить обновления. Попробуйте позже",
+        ),
+        Status::Available(version) => {
+            download = format!("Обновить до {version}");
+            (
+                download.as_str(),
+                "После подтверждения плеер обновится и перезапустится",
+            )
+        }
+        Status::Downloading => (
+            "Загружаем…",
+            "Проверим файл перед перезапуском. Не закрывайте плеер",
+        ),
+        Status::Restarting => ("Перезапуск…", "Обновление установлено"),
+        Status::InstallFailed(message) => ("Повторить", *message),
+    };
+    c.text(1, 14., "Обновления на GitHub", 24., UPDATE_Y, 212., WHITE);
+    c.text(0, 12., hint, 24., 290., 392., SOFT);
+    c.pill(244., UPDATE_Y - 16., 172., 32., HOT);
+    let ink = if status.busy() {
+        SUB
+    } else {
+        c.glow(244., UPDATE_Y - 16., 172., 32., hover * 0.7);
+        WHITE
+    };
+    c.center(1, 13., label, 244., UPDATE_Y, 172., ink);
+}
 fn media_action(key: u16, playing: bool) -> Option<Action> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     match key {
@@ -1985,6 +2077,20 @@ mod tests {
         assert_eq!(app.glass.fill, 0.);
         app.drag(360., 288.);
         assert_eq!(app.glass.fill, 1.);
+    }
+    #[test]
+    fn update_action_excludes_busy_state_switch_and_guidance() {
+        let offer = Status::Available("1.2.3".into());
+        for state in [&Status::Idle, &Status::Current, &Status::Failed, &offer] {
+            assert!(update_at(330., 262., state));
+            for (x, y) in [(330., 217.), (243., 262.), (416., 262.), (330., 290.)] {
+                assert!(!update_at(x, y, state));
+            }
+        }
+        for state in [Status::Checking, Status::Downloading, Status::Restarting] {
+            assert!(!update_at(330., 262., &state));
+        }
+        assert!(update_at(330., 262., &Status::InstallFailed("Сбой")));
     }
     #[test]
     fn effect_hits_exclude_header_fill_and_compact_controls() {
