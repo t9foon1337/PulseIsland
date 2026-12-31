@@ -1319,11 +1319,12 @@ dependencies = [
 
 [[package]]
 name = "pulse-island"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "fontdue",
  "image",
+ "rand 0.9.5",
  "reqwest",
  "rodio",
  "serde_json",

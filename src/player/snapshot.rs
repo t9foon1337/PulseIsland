@@ -1,4 +1,4 @@
-use super::{queue::Queue, write_atomic, ListKind, Result, Source, Track};
+use super::{queue::Queue, write_atomic, ListKind, Repeat, Result, Source, Track};
 use serde_json::{json, Value};
 use std::{
     fs::File,
@@ -86,6 +86,20 @@ fn valid(queue: &Queue, position: f32) -> bool {
         }
         Source::List { id, .. } => valid_id(id) && queue.start < queue.rows.len(),
     };
+    if queue.repeat == Repeat::All && !queue.list() {
+        return false;
+    }
+    if !queue.order.is_empty() {
+        if !queue.list() || queue.order.len() != queue.rows.len() || queue.order.len() < 2 {
+            return false;
+        }
+        let mut seen = vec![false; queue.order.len()];
+        for &i in &queue.order {
+            if i >= seen.len() || std::mem::replace(&mut seen[i], true) {
+                return false;
+            }
+        }
+    }
     source_ok
         && position.is_finite()
         && position >= 0.0
@@ -219,13 +233,22 @@ pub(super) fn save(
         return Err(io::ErrorKind::InvalidData.into());
     }
     let current = &queue.rows[queue.at];
+    let mut source = source_json(&queue.source);
+    source["repeat"] = json!(match queue.repeat {
+        Repeat::Off => "off",
+        Repeat::One => "one",
+        Repeat::All => "all",
+    });
+    if !queue.order.is_empty() {
+        source["order"] = json!(queue.order);
+    }
     let mut bytes = vec![b'['];
     serde_json::to_writer(
         &mut bytes,
         &(
             VERSION,
             uid,
-            source_json(&queue.source),
+            source,
             queue.at,
             queue.start,
             position,
@@ -277,6 +300,25 @@ pub(super) fn read(path: &Path, uid: &str) -> Result<Option<(Queue, f32, bool)>>
         rows: values.map(track_from).collect::<Result<_>>()?,
         at,
         start,
+        repeat: match source.get("repeat").map(Value::as_str) {
+            None | Some(Some("off")) => Repeat::Off,
+            Some(Some("one")) => Repeat::One,
+            Some(Some("all")) => Repeat::All,
+            _ => return Err(INVALID),
+        },
+        order: match source.get("order") {
+            Some(value) => value
+                .as_array()
+                .ok_or(INVALID)?
+                .iter()
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .ok_or(INVALID)
+                })
+                .collect::<Result<_>>()?,
+            None => Vec::new(),
+        },
     };
     if !valid(&queue, position) || queue.rows[at].id != id || queue.rows[at].album_id != album {
         return Err(INVALID);
@@ -313,6 +355,8 @@ mod tests {
             rows: vec![other, song.clone(), song.clone()],
             at: 1,
             start: 2,
+            repeat: Repeat::All,
+            order: vec![2, 0, 1],
         };
         save(&path, "A", &queue, 19.875, false)?;
         assert!(read(&path, "a").unwrap().is_none());
@@ -323,6 +367,8 @@ mod tests {
         assert_eq!((position, playing), (19.875, false));
         assert_eq!(restored.source, queue.source);
         assert_eq!((restored.start, restored.at), (2, 1));
+        assert_eq!(restored.repeat, Repeat::All);
+        assert_eq!(restored.order, queue.order);
         assert_eq!(
             restored.rows.iter().map(Track::full_id).collect::<Vec<_>>(),
             ["7:13", "7:12", "7:12"]
@@ -347,6 +393,16 @@ mod tests {
             fs::write(&path, serde_json::to_vec(&snapshot)?)?;
             assert!(read(&path, "A").is_err());
         }
+        let mut old: Value = serde_json::from_str(&raw)?;
+        old[0][2]["order"] = json!([0, 0, 2]);
+        fs::write(&path, serde_json::to_vec(&old)?)?;
+        assert!(read(&path, "A").is_err());
+        old[0][2] = source_json(&queue.source);
+        fs::write(&path, serde_json::to_vec(&old)?)?;
+        let legacy = read(&path, "A").unwrap().unwrap().0;
+        assert!(legacy.order.is_empty() && legacy.repeat == Repeat::Off);
+        queue.order.clear();
+        queue.repeat = Repeat::One;
         queue.start = 0;
         for source in [
             Source::Wave,
@@ -360,6 +416,7 @@ mod tests {
             save(&path, "A", &queue, 0.0, true)?;
             let (wave, position, playing) = read(&path, "A").unwrap().unwrap();
             assert_eq!(wave.source, queue.source);
+            assert_eq!(wave.repeat, Repeat::One);
             assert_eq!((wave.at, position, playing), (1, 0.0, true));
         }
         fs::remove_file(&path)?;

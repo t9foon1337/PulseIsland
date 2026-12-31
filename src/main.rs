@@ -552,11 +552,7 @@ unsafe fn run() {
             if msg.message == WM_QUIT {
                 break 'window;
             }
-            if previous_focus.is_some()
-                && app
-                    .note_editor()
-                    .is_some_and(|editor| editor.input(hwnd, Some(&msg)))
-            {
+            if previous_focus.is_some() && app.input(hwnd, Some(&msg)) {
                 redraw = true;
                 continue;
             }
@@ -786,17 +782,16 @@ unsafe fn run() {
             if app.quit {
                 break 'window;
             }
-            // Only a deliberate day click may take keyboard focus. A background
-            // save must not reactivate our old window after the user Alt-Tabs.
-            if let Some(editor) = app.note_editor() {
+            // Only a deliberate editor click takes focus. Never reactivate on Alt-Tab.
+            if app.editing() {
                 if previous_focus.is_none() {
                     previous_focus = Some(GetForegroundWindow());
                     input_style(hwnd, mode, true);
                     SetForegroundWindow(hwnd);
                 }
-                editor.input(hwnd, None);
+                app.input(hwnd, None);
             } else if let Some(previous) = previous_focus.take() {
-                app.blur_note();
+                app.blur_editor();
                 input_style(hwnd, mode, false);
                 if GetForegroundWindow() == hwnd
                     && previous != hwnd
@@ -926,7 +921,7 @@ unsafe fn run() {
             MWMO_INPUTAVAILABLE,
         );
     }
-    app.blur_note();
+    app.blur_editor();
     drop(media);
     drop(tray);
     if fallback {

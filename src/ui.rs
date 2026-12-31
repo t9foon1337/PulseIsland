@@ -1,3 +1,4 @@
+mod discover;
 mod extras;
 mod updates;
 
@@ -23,15 +24,22 @@ use tiny_skia::Pixmap;
 use updates::{Status, Updates};
 use windows_sys::{
     core::w,
-    Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    Win32::{
+        Foundation::HWND,
+        UI::{
+            Shell::ShellExecuteW,
+            WindowsAndMessaging::{MSG, SW_SHOWNORMAL},
+        },
+    },
 };
-use yamusic_core::{api::Track, audio::output::TAP};
+use yamusic_core::{api::Track, audio::output::TAP, player::Repeat};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Home,
     Wave,
     Lists,
+    Discover,
     Tracks,
     Queue,
     Text,
@@ -50,6 +58,9 @@ const TABS: [(Page, &str, &str); 6] = [
 ];
 const TAB_W: f32 = 420. / TABS.len() as f32;
 const TOOLS: [f32; 5] = [274., 309., 344., 379., 414.];
+const TRANSPORT_X: [f32; 8] = [13., 75., 103., 146., 194., 246., 294., 338.];
+const VOLUME_X: f32 = 345.;
+const VOLUME_W: f32 = 80.;
 pub(crate) const EFFECTS: [&str; 5] = ["Пульс", "Орбиты", "Волна", "Спокойный", "Выкл"];
 const EFFECT_X: [f32; EFFECTS.len() + 1] = [100., 156., 222., 278., 368., 416.];
 const EFFECT_Y: f32 = 255.;
@@ -59,6 +70,7 @@ const FILL_Y: f32 = 288.;
 const FILL_W: f32 = 160.;
 const HEART: &str = "\u{eb52}";
 const OUTLINE: &str = "\u{eb51}";
+const SHUFFLE: &str = "\u{e8b1}";
 
 fn tool_at(x: f32, y: f32) -> Option<usize> {
     if !(8.0..45.).contains(&y) {
@@ -86,7 +98,7 @@ fn enabled(page: Page, ready: bool) -> bool {
     ready || matches!(page, Page::Mixer | Page::Calendar | Page::Journal)
 }
 fn tab(page: Page) -> Page {
-    if page == Page::Tracks {
+    if matches!(page, Page::Tracks | Page::Discover) {
         Page::Lists
     } else {
         page
@@ -99,14 +111,31 @@ fn row(y: f32) -> Option<usize> {
         None
     }
 }
-fn queue_home_at(x: f32, y: f32) -> bool {
+fn search_at(x: f32, y: f32) -> bool {
+    (187.0..288.).contains(&x) && (199.0..230.).contains(&y)
+}
+fn tracks_back_at(x: f32, y: f32) -> bool {
+    (13.0..54.).contains(&x) && (198.0..235.).contains(&y)
+}
+fn can_mix(b: &Backend) -> bool {
+    b.ready && b.opened.is_some() && !b.loading_list && b.tracks.len() > 1
+}
+fn header_action_at(x: f32, y: f32) -> bool {
     (295.0..416.).contains(&x) && (199.0..230.).contains(&y)
 }
+fn transport_at(x: f32, y: f32) -> Option<usize> {
+    if !(92.0..140.).contains(&y) {
+        return None;
+    }
+    TRANSPORT_X
+        .windows(2)
+        .position(|edge| (edge[0]..edge[1]).contains(&x))
+}
 fn volume_hover(x: f32, y: f32) -> bool {
-    (299.0..431.).contains(&x) && (92.0..143.).contains(&y)
+    (340.0..430.).contains(&x) && (92.0..143.).contains(&y)
 }
 fn volume(x: f32) -> f32 {
-    fraction(x, 329., 85.)
+    fraction(x, VOLUME_X, VOLUME_W)
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
@@ -252,7 +281,11 @@ impl Cards {
 #[derive(Default)]
 struct Motion {
     tools: [f32; TOOLS.len()],
-    transport: [f32; 5],
+    transport: [f32; TRANSPORT_X.len() - 1],
+    shuffle: f32,
+    repeat: f32,
+    mix: f32,
+    search: f32,
     tabs: [f32; TABS.len()],
     hint: Option<usize>,
     dwell: f32,
@@ -311,21 +344,9 @@ impl Motion {
             page == Page::Settings && (244.0..416.).contains(&x) && (199.0..235.).contains(&y),
             dt,
         );
-        for (i, (a, b)) in [
-            (12., 108.),
-            (108., 139.),
-            (144., 194.),
-            (194., 247.),
-            (247., 296.),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            moving |= ease(
-                &mut self.transport[i],
-                (a..b).contains(&x) && (92.0..139.).contains(&y),
-                dt,
-            );
+        let transport = transport_at(x, y);
+        for (i, v) in self.transport.iter_mut().enumerate() {
+            moving |= ease(v, transport == Some(i), dt);
         }
         let hint = tab_at(x, y);
         if hint != self.hint {
@@ -375,11 +396,17 @@ impl Motion {
         }
         moving |= ease(
             &mut self.action,
-            page == Page::Queue && queue_home_at(x, y)
-                || (198.0..235.).contains(&y)
-                    && ((page == Page::Lists && x > 292.) || (page == Page::Tracks && x < 54.)),
+            page == Page::Queue && header_action_at(x, y)
+                || page == Page::Lists && (198.0..235.).contains(&y) && x > 292.
+                || page == Page::Tracks && tracks_back_at(x, y),
             dt,
         );
+        moving |= ease(
+            &mut self.mix,
+            page == Page::Tracks && header_action_at(x, y),
+            dt,
+        );
+        moving |= ease(&mut self.search, page == Page::Lists && search_at(x, y), dt);
         moving |= ease(
             &mut self.cover,
             (13.0..69.).contains(&x) && (10.0..64.).contains(&y),
@@ -392,6 +419,8 @@ impl Motion {
             (&mut self.shake, 2.),
             (&mut self.pulse, 3.),
             (&mut self.heart, 2.35),
+            (&mut self.shuffle, 3.6),
+            (&mut self.repeat, 3.),
         ] {
             *value = (*value - dt * rate).max(0.);
             moving |= *value > 0.;
@@ -403,6 +432,82 @@ impl Motion {
             moving = true;
         }
         moving
+    }
+
+    fn mode_hint(&self, b: &Backend, page: Page) -> Option<&'static str> {
+        if self.transport[2] > 0.94 {
+            Some(if !b.can_shuffle() {
+                "Включите плейлист хотя бы с двумя треками"
+            } else if b.shuffle_on() {
+                "Вернуть порядок плейлиста"
+            } else {
+                "Перемешать плейлист"
+            })
+        } else if self.transport[6] > 0.94 {
+            Some(match b.repeat() {
+                _ if b.id.is_empty() => "Выберите трек для повтора",
+                Repeat::Off if b.can_repeat_list() => "Повторять плейлист",
+                Repeat::Off | Repeat::All => "Повторять трек",
+                Repeat::One => "Выключить повтор",
+            })
+        } else if page == Page::Tracks && self.mix > 0.94 {
+            Some(if can_mix(b) {
+                "Слушать вперемешку со случайного трека"
+            } else {
+                "Для перемешивания нужны хотя бы два трека"
+            })
+        } else {
+            None
+        }
+    }
+
+    fn paint_modes(&self, c: &mut Canvas, b: &Backend, accent: u32) {
+        // Let the arrows turn before revealing the upright numeral.
+        let repeat = b.repeat();
+        let glyph = if matches!(repeat, Repeat::One) && self.repeat < 0.35 {
+            "repeat-one"
+        } else {
+            "repeat"
+        };
+        for (i, x, key, enabled, active, t) in [
+            (
+                2,
+                124.,
+                SHUFFLE,
+                b.can_shuffle(),
+                b.shuffle_on(),
+                self.shuffle,
+            ),
+            (
+                6,
+                316.,
+                glyph,
+                !b.id.is_empty(),
+                !matches!(repeat, Repeat::Off),
+                self.repeat,
+            ),
+        ] {
+            let hover = if enabled { self.transport[i] } else { 0. };
+            let pop = 4. * t * (1. - t);
+            let angle = if i == 2 {
+                1.5 * (0.5 - t) * pop
+            } else {
+                -std::f32::consts::PI * t * t * (3. - 2. * t)
+            };
+            let alpha = c.opacity;
+            let ink = if !enabled {
+                c.opacity *= 0.65;
+                SUB
+            } else if active {
+                c.pill(x - 2., 132., 4., 4., accent);
+                accent
+            } else {
+                WHITE
+            };
+            c.glow(x - 17., 99., 34., 34., 0.65 * hover);
+            c.rotated_icon(key, x, 116., 19. + 2. * hover + 4. * pop, ink, angle);
+            c.opacity = alpha;
+        }
     }
 
     fn paint_heart(&self, c: &mut Canvas, liked: bool) {
@@ -444,6 +549,9 @@ pub struct Island {
     backend: Backend,
     rpc: Presence,
     thumbnails: HashMap<String, Option<Art>>,
+    discover: discover::Discover,
+    discover_back: Page,
+    artist_end: f32,
     fetching: usize,
     save_error: bool,
     effect_save_error: bool,
@@ -516,6 +624,9 @@ impl Island {
         Self {
             rpc: Presence::new(),
             thumbnails: HashMap::new(),
+            discover: discover::Discover::default(),
+            discover_back: Page::Lists,
+            artist_end: 0.,
             fetching: 0,
             save_error: false,
             effect_save_error: false,
@@ -620,16 +731,27 @@ impl Island {
             && self.cards.queue.is_empty()
             && !self.extras.karaoke()
             && self.backend.code.is_empty()
-            && !(self.page == Page::Calendar && self.calendar.editing())
+            && !self.editing()
     }
     pub fn openness(&self) -> f32 {
         self.open.clamp(0., 1.)
     }
-    pub fn note_editor(&mut self) -> Option<&mut system::Calendar> {
-        (self.page == Page::Calendar && self.shown == Page::Calendar && self.calendar.editing())
-            .then_some(&mut self.calendar)
+    pub fn editing(&self) -> bool {
+        match self.page {
+            Page::Calendar => self.calendar.editing(),
+            Page::Discover => self.discover.editing(),
+            _ => false,
+        }
     }
-    pub fn blur_note(&mut self) {
+    pub fn input(&mut self, hwnd: HWND, msg: Option<&MSG>) -> bool {
+        match self.page {
+            Page::Calendar => self.calendar.input(hwnd, msg),
+            Page::Discover => self.discover.input(hwnd, msg),
+            _ => false,
+        }
+    }
+    pub fn blur_editor(&mut self) {
+        self.discover.blur();
         self.calendar.blur();
     }
     pub fn show_settings(&mut self) {
@@ -734,6 +856,7 @@ impl Island {
                         .get((idx - 3) as usize)
                         .and_then(|item| item.cover.as_ref())
                 }
+                Page::Discover => self.discover.cover(n),
                 Page::Lists => b.covers.get(self.list_at + n).and_then(Option::as_ref),
                 Page::Tracks => b
                     .tracks
@@ -770,7 +893,16 @@ impl Island {
         // Follow a growing wave at its tail, but don't move rows under a browsing pointer.
         let queue_index = self.backend.queue_index();
         let following = self.queue_at == self.queue_home();
+        let signed_in = self.backend.ready;
         self.backend.tick();
+        if signed_in && !self.backend.ready {
+            self.discover = discover::Discover::default();
+            if self.page == Page::Discover {
+                self.page = Page::Home;
+            }
+        }
+        let discovering =
+            self.page == Page::Discover && self.discover.tick(dt, mouse, &self.backend);
         self.extras.tick(&mut self.backend, dt);
         self.preview = (self.preview - dt).max(0.);
         let reaction = self.backend.take_reaction();
@@ -931,7 +1063,7 @@ impl Island {
         let target = if mode == Mode::Desktop
             && (self.linger > 0.
                 || self.pin
-                || (self.page == Page::Calendar && self.calendar.editing())
+                || self.editing()
                 || self.drag.is_some()
                 || !self.backend.code.is_empty())
         {
@@ -1030,6 +1162,7 @@ impl Island {
             || self.drag.is_some()
             || moving
             || calendar_motion
+            || discovering
             || card_motion
             || self.glass.pulse.moving()
             || self.shown == Page::Text && (listen || self.captions.moving())
@@ -1069,6 +1202,7 @@ impl Island {
             }
             Page::Calendar => {}
             Page::Journal => self.journal.scroll(d),
+            Page::Discover => self.discover.scroll(d),
             Page::Lists => {
                 self.list_at = self
                     .list_at
@@ -1164,6 +1298,18 @@ impl Island {
                 3 => self.pin = !self.pin,
                 _ => self.settings(),
             }
+        } else if (42.0..64.).contains(&y)
+            && (74.0..self.artist_end).contains(&x)
+            && self.backend.ready
+        {
+            if let Some(artist) = self.song.as_ref().and_then(crate::player::primary_artist) {
+                if self.page != Page::Discover {
+                    self.discover_back = self.page;
+                }
+                self.discover
+                    .artist(artist.id.clone(), artist.name.clone(), self.backend.api());
+                self.page = Page::Discover;
+            }
         } else if let Some(i) = tab_at(x, y) {
             let page = TABS[i].0;
             if enabled(page, self.backend.ready) {
@@ -1256,8 +1402,17 @@ impl Island {
                         self.extras.settings_click(x, y);
                     }
                 }
+                Page::Discover => {
+                    if !self.discover.click(x, y, &mut self.backend) {
+                        self.page = self.discover_back;
+                    }
+                }
                 Page::Lists => {
-                    if y < 236. && x > 292. {
+                    if search_at(x, y) {
+                        self.discover_back = Page::Lists;
+                        self.discover.open();
+                        self.page = Page::Discover;
+                    } else if header_action_at(x, y) {
                         self.backend.action(Action::Refresh);
                         self.list_at = 0;
                         self.thumbnails.clear();
@@ -1271,7 +1426,10 @@ impl Island {
                     }
                 }
                 Page::Tracks => {
-                    if y < 236. {
+                    if header_action_at(x, y) && can_mix(&self.backend) {
+                        self.backend.action(Action::MixPlaylist);
+                        self.motion.shuffle = 1.;
+                    } else if tracks_back_at(x, y) {
                         self.page = Page::Lists;
                     } else if let Some(i) = row(y)
                         .map(|i| i + self.track_at)
@@ -1281,7 +1439,7 @@ impl Island {
                     }
                 }
                 Page::Queue => {
-                    if queue_home_at(x, y) {
+                    if header_action_at(x, y) {
                         self.queue_at = self.queue_home();
                     } else if let Some(action) = self.queue_action(y) {
                         self.backend.action(action);
@@ -1309,23 +1467,45 @@ impl Island {
             }
         } else if (66.0..92.0).contains(&y) && self.backend.duration > 0. {
             self.drag = Some(Drag::Seek);
-        } else if (92.0..139.0).contains(&y) {
-            match x as i32 {
-                12..=138 => {
-                    if x < 108. {
-                        self.backend.action(Action::Wave);
-                        self.motion.pulse = 1.;
-                    }
-                    self.page = if x >= 108. && self.page == Page::Wave {
+        } else if volume_hover(x, y) && y >= 114. && self.volume_open > 0.55 {
+            self.drag = Some(Drag::Volume);
+        } else {
+            match transport_at(x, y) {
+                Some(0) => {
+                    self.backend.action(Action::Wave);
+                    self.motion.pulse = 1.;
+                    self.page = Page::Wave;
+                }
+                Some(1) => {
+                    self.page = if self.page == Page::Wave {
                         Page::Home
                     } else {
                         Page::Wave
                     };
                 }
-                144..=193 => self.backend.action(Action::Prev),
-                194..=246 => self.backend.action(Action::Toggle),
-                247..=295 => self.backend.action(Action::Next),
-                325..=425 if self.volume_open > 0.55 => self.drag = Some(Drag::Volume),
+                Some(2) if self.backend.can_shuffle() => {
+                    self.backend.action(Action::Shuffle);
+                    self.motion.shuffle = 1.;
+                    let text = if self.backend.shuffle_on() {
+                        "Треки вперемешку"
+                    } else {
+                        "Треки по порядку"
+                    };
+                    self.cards.show(SHUFFLE, text, 1.25);
+                }
+                Some(3) => self.backend.action(Action::Prev),
+                Some(4) => self.backend.action(Action::Toggle),
+                Some(5) => self.backend.action(Action::Next),
+                Some(6) if !self.backend.id.is_empty() => {
+                    self.backend.action(Action::Repeat);
+                    self.motion.repeat = 1.;
+                    let text = match self.backend.repeat() {
+                        Repeat::Off => "Повтор выключен",
+                        Repeat::All => "Повтор плейлиста",
+                        Repeat::One => "Повтор трека",
+                    };
+                    self.cards.show("repeat", text, 1.25);
+                }
                 _ => {}
             }
         }
@@ -1354,6 +1534,7 @@ impl Island {
                 .paint(&mut c, 12., self.extras.size().1 + 10., w - 24., true);
             c.opacity = 1.;
         }
+        self.artist_end = 0.;
         if o == 0. && self.extras.overlay(&mut c, b, &self.lines, &self.notice) {
             return;
         }
@@ -1422,10 +1603,26 @@ impl Island {
             c.opacity *= 1. - shift;
             let sub = if self.song.is_some() && anim.tools[0] > 0.94 {
                 "Отметить момент в журнале"
+            } else if b.ready && b.message.is_empty() {
+                anim.mode_hint(b, self.shown).unwrap_or(sub)
             } else {
                 sub
             };
-            c.text(0, 14., sub, tx, 50., 418. - tx, SOFT);
+            let artist = b.ready
+                && b.message.is_empty()
+                && self.song.as_ref().is_some_and(|t| {
+                    t.artists == sub && crate::player::primary_artist(t).is_some()
+                });
+            if artist {
+                self.artist_end = (tx + c.width(0, 14., sub)).min(399.) + 19.;
+                let over = (74.0..self.artist_end).contains(&self.mouse.0)
+                    && (42.0..64.).contains(&self.mouse.1);
+                let ink = if over { WHITE } else { SOFT };
+                c.text(0, 14., sub, tx, 50., 399. - tx, ink);
+                c.icon("\u{e76c}", self.artist_end - 9., 50., 9., ink);
+            } else {
+                c.text(0, 14., sub, tx, 50., 418. - tx, SOFT);
+            }
             c.opacity = alpha;
         } else {
             self.cards.paint(&mut c, 76., 52., w - 94., false);
@@ -1451,9 +1648,9 @@ impl Island {
             c.pill(399., 12., 30., 30., FOG);
         }
         c.icon("\u{e713}", TOOLS[4], 27., 18., WHITE);
+        let accent = if c.light { 0xff1657bd } else { 0xffffd840 };
         if self.updates.has_offer() {
-            let dot = if c.light { 0xff1657bd } else { 0xffffd840 };
-            c.pill(421., 12., 7., 7., dot);
+            c.pill(421., 12., 7., 7., accent);
         }
         if !b.ready {
             if b.code.is_empty() {
@@ -1487,34 +1684,35 @@ impl Island {
             let z = anim.transport[0] + 2. * pulse;
             let ink = if b.wave { INK } else { WHITE };
             c.pill(
-                13. + shake - z,
+                13.,
                 99. - z,
-                125. + 2. * z,
+                90.,
                 34. + 2. * z,
                 if b.wave { WHITE } else { FOG },
             );
-            c.glow(13. + shake, 99., 125., 34., anim.transport[0] * 0.6);
-            c.center(1, 13., "Моя волна", 13. + shake, 116., 94., ink);
+            c.glow(13., 99., 90., 34., anim.transport[0] * 0.6);
+            c.center(1, 13., "Волна", 13. + shake * 0.5, 116., 62., ink);
             c.opacity *= 0.28;
-            c.pill(106. + shake, 108., 1., 16., ink);
+            c.pill(75., 108., 1., 16., ink);
             c.opacity = alpha;
-            c.glow(109. + shake, 103., 26., 26., anim.transport[1]);
+            c.glow(77., 104., 24., 24., anim.transport[1]);
             c.icon(
                 if self.page == Page::Wave {
                     "\u{e70e}"
                 } else {
                     "\u{e70d}"
                 },
-                122. + shake,
+                89.,
                 116.,
                 11. + 2. * anim.transport[1],
                 ink,
             );
-            for (i, x, glyph) in [(2, 168., "\u{e892}"), (4, 272., "\u{e893}")] {
+            anim.paint_modes(&mut c, b, accent);
+            for (i, x, glyph) in [(3, 168., "\u{e892}"), (5, 272., "\u{e893}")] {
                 c.glow(x - 19., 97., 38., 38., 0.65 * anim.transport[i]);
                 c.icon(glyph, x, 116., 19. + 2. * anim.transport[i], WHITE);
             }
-            let grow = 2. * anim.transport[3];
+            let grow = 2. * anim.transport[4];
             c.pill(
                 198. - grow,
                 94. - grow,
@@ -1529,40 +1727,30 @@ impl Island {
                 c.icon("\u{e768}", 221., 116., 18., INK);
             }
             let v = self.volume_open.clamp(0., 1.);
-            let alpha = c.opacity;
+            let level_y = 116. - 10. * v;
             c.icon(
                 if b.volume < 0.001 {
                     "\u{e74f}"
                 } else {
                     "\u{e767}"
                 },
-                348. - 38. * v,
-                116.,
+                362.,
+                level_y,
                 17.,
                 WHITE,
             );
-            c.opacity = alpha * (1. - v);
             c.center(
                 1,
                 13.,
                 &format!("{:.0}%", b.volume * 100.),
-                361.,
-                116.,
-                65.,
+                374.,
+                level_y,
+                46.,
                 SOFT,
             );
             if v > 0.01 {
                 c.opacity = alpha * v;
-                bar(&mut c, 414. - 85. * v, 116., 85. * v, b.volume, v);
-                c.center(
-                    1,
-                    11.,
-                    &format!("{:.0}%", b.volume * 100.),
-                    332.,
-                    99.,
-                    80.,
-                    SOFT,
-                );
+                bar(&mut c, VOLUME_X, 126., VOLUME_W, b.volume, v);
             }
             c.opacity = alpha;
         }
@@ -1615,7 +1803,7 @@ impl Island {
                     let idx = wheel_index(i, b.wheel.len());
                     let (name, sub, glyph, art) = match idx {
                         -1 => ("Моя волна", "Все рекомендации", "\u{e8d6}", None),
-                        0 => ("Встряхнуть Мою волну", "", "\u{e8b1}", None),
+                        0 => ("Встряхнуть Мою волну", "", SHUFFLE, None),
                         1 => (
                             "По треку",
                             self.song
@@ -1693,6 +1881,7 @@ impl Island {
                     }
                 }
             }
+            Page::Discover => self.discover.paint(&mut c, b, &self.thumbnails),
             Page::Mixer => self.mixer.paint(&mut c, &anim.rows),
             Page::Calendar => {
                 if !self.calendar.editing() {
@@ -1819,7 +2008,11 @@ impl Island {
                     (self.track_at, b.tracks.len())
                 };
                 if lists {
-                    c.text(1, 18., "Мои плейлисты", 24., 214., 254., WHITE);
+                    c.text(1, 18., "Мои плейлисты", 24., 214., 158., WHITE);
+                    c.pill(187., 199., 101., 31., FOG);
+                    c.glow(187., 199., 101., 31., anim.search);
+                    c.icon("search", 209., 214., 16. + anim.search, WHITE);
+                    c.text(1, 13., "Поиск", 225., 214., 59., WHITE);
                     c.pill(295., 199., 121., 31., FOG);
                     c.glow(295., 199., 121., 31., anim.action);
                     c.icon("\u{e72c}", 313., 214., 14., WHITE);
@@ -1841,8 +2034,18 @@ impl Island {
                         .opened
                         .and_then(|i| b.playlists.get(i))
                         .map_or("Плейлист", String::as_str);
-                    c.text(1, 17., name, 61., 214., 298., WHITE);
-                    c.center(0, 14., &count.to_string(), 365., 214., 50., SOFT);
+                    let count = count.to_string();
+                    let width = c.width(0, 14., &count);
+                    c.text(1, 17., name, 61., 214., 212. - width, WHITE);
+                    c.text(0, 14., &count, 283. - width, 214., width, SOFT);
+                    let enabled = can_mix(b);
+                    let ink = if enabled { WHITE } else { SUB };
+                    c.pill(295., 199., 121., 31., FOG);
+                    if enabled {
+                        c.glow(295., 199., 121., 31., anim.mix);
+                    }
+                    c.icon(SHUFFLE, 311., 214., 16., ink);
+                    c.center(1, 13., "Перемешать", 322., 214., 88., ink);
                 }
                 if count == 0 {
                     let t = if queue {
@@ -2082,32 +2285,128 @@ mod tests {
         app.click(395., 167.);
         assert!(app.page == Page::Home);
     }
+    fn tracks() -> Vec<Track> {
+        [
+            "Утро",
+            "Дорога",
+            "Высота",
+            "Огни",
+            "Ветер",
+            "Огни",
+            "Север",
+            "Море",
+            "Вечер",
+            "Город",
+            "Возвращение",
+        ]
+        .into_iter()
+        .map(|title| {
+            yamusic_core::api::parse_track(&serde_json::json!({
+                "id": title, "title": title, "artists": [{"id": "1", "name": "Маяк"}],
+                "durationMs": 180000
+            }))
+            .unwrap()
+        })
+        .collect()
+    }
+    #[test]
+    fn search_and_artist_keep_player_and_return_to_their_entry_page() {
+        let mut app = Island::with_backend(false, false, Backend::default(), 0.5);
+        app.backend.test_queue(tracks(), 2);
+        app.open = 1.;
+        app.pin = true;
+        app.click(44., 167.);
+        for _ in 0..50 {
+            app.tick(0.016, (236., 214.), Mode::Desktop);
+        }
+        app.click(236., 214.);
+        assert!(app.page == Page::Discover && app.editing());
+        for _ in 0..50 {
+            app.tick(0.016, (236., 214.), Mode::Desktop);
+        }
+        app.click(33., 214.);
+        assert!(app.page == Page::Lists && !app.editing());
+        app.click(185., 167.);
+        for _ in 0..50 {
+            app.tick(0.016, (90., 50.), Mode::Desktop);
+        }
+        let mut img = Pixmap::new(440, 490).unwrap();
+        app.paint(&mut img, 1., Mode::Desktop, [false; 2]);
+        app.click(90., 50.);
+        assert!(app.page == Page::Discover && !app.editing());
+        for _ in 0..50 {
+            app.tick(0.016, (33., 214.), Mode::Desktop);
+        }
+        app.click(33., 214.);
+        assert!(app.page == Page::Queue && app.backend.queue_index() == 2);
+    }
+    #[test]
+    fn playlist_modes_animate_and_wave_only_repeats_one_track() {
+        let mut app = Island::with_backend(false, false, Backend::default(), 0.5);
+        app.open = 1.;
+        app.pin = true;
+        app.backend.test_queue(tracks(), 1);
+        app.click(124., 116.);
+        assert!(app.page == Page::Home && !app.backend.shuffle_on());
+        assert_eq!(app.motion.shuffle, 0.);
+        app.click(316., 116.);
+        assert!(matches!(app.backend.repeat(), Repeat::One));
+        app.click(316., 116.);
+        assert!(matches!(app.backend.repeat(), Repeat::Off));
+
+        app.backend.test_playlist(tracks(), 0);
+        app.tick(0.02, (124., 116.), Mode::Desktop);
+        assert!(!app.click(124., 116.));
+        assert!(app.backend.shuffle_on());
+        assert!(!app.click(316., 116.));
+        assert!(matches!(app.backend.repeat(), Repeat::All));
+        app.tick(0.08, (316., 116.), Mode::Desktop);
+        assert_eq!(app.volume_open, 0.);
+        for t in [app.motion.shuffle, app.motion.repeat] {
+            assert!(t > 0. && t < 1.);
+        }
+        let mut img = Pixmap::new(440, 194).unwrap();
+        app.paint(&mut img, 1., Mode::Desktop, [false; 2]);
+        for x in [124, 316] {
+            let dot = img.pixel(x, 134).unwrap();
+            assert!(dot.red() > 220 && dot.blue() < 100);
+        }
+        app.click(316., 116.);
+        assert!(matches!(app.backend.repeat(), Repeat::One));
+        for _ in 0..30 {
+            app.tick(0.016, (316., 116.), Mode::Desktop);
+        }
+        assert_eq!((app.motion.shuffle, app.motion.repeat), (0., 0.));
+        app.paint(&mut img, 1., Mode::Desktop, [true; 2]);
+        for x in [124, 316] {
+            let dot = img.pixel(x, 134).unwrap();
+            assert!(dot.blue() > 160 && dot.red() < 60);
+        }
+        app.click(316., 116.);
+        app.click(124., 116.);
+        assert!(matches!(app.backend.repeat(), Repeat::Off));
+        assert!(!app.backend.shuffle_on());
+    }
+    #[test]
+    fn playlist_header_mixes_only_loaded_tracks_without_going_back() {
+        let mut app = Island::with_backend(false, false, Backend::default(), 0.5);
+        app.open = 1.;
+        app.page = Page::Tracks;
+        app.shown = app.page;
+        app.fade = 1.;
+        app.extra = 1.;
+        app.backend.test_playlist(tracks(), 0);
+        app.backend.loading_list = true;
+        app.click(355., 214.);
+        assert!(app.page == Page::Tracks && !app.backend.shuffle_on());
+        app.backend.loading_list = false;
+        app.click(355., 214.);
+        assert!(app.page == Page::Tracks && app.backend.shuffle_on());
+        app.click(33., 214.);
+        assert!(app.page == Page::Lists);
+    }
     #[test]
     fn queue_centers_current_and_routes_absolute_rows_while_browsing() {
-        let tracks = || {
-            [
-                "Утро",
-                "Дорога",
-                "Высота",
-                "Огни",
-                "Ветер",
-                "Огни",
-                "Север",
-                "Море",
-                "Вечер",
-                "Город",
-                "Возвращение",
-            ]
-            .into_iter()
-            .map(|title| {
-                yamusic_core::api::parse_track(&serde_json::json!({
-                    "id": title, "title": title, "artists": [{"id": "1", "name": "Маяк"}],
-                    "durationMs": 180000
-                }))
-                .unwrap()
-            })
-            .collect()
-        };
         let mut app = Island::with_backend(false, false, Backend::default(), 0.5);
         app.backend.test_queue(tracks(), 5);
         app.open = 1.;
@@ -2288,11 +2587,18 @@ mod tests {
             app.tick(0.012, (350., 116.), Mode::Desktop);
         }
         assert!(app.volume_open > 0.95);
-        app.tick(0.012, (180., 116.), Mode::Desktop);
+        app.scroll(-1);
+        assert!((app.backend.volume - 0.36).abs() < 0.001);
+        assert!(app.click(385., 126.));
+        assert_eq!(app.backend.volume, 0.5);
+        app.drag(425., 126.);
+        app.release();
+        assert_eq!(app.backend.volume, 1.);
+        app.tick(0.012, (316., 116.), Mode::Desktop);
         assert!(app.volume_open > 0. && app.volume_open < 1.);
-        app.click(122., 116.);
+        app.click(89., 116.);
         for _ in 0..50 {
-            app.tick(0.012, (122., 116.), Mode::Desktop);
+            app.tick(0.012, (89., 116.), Mode::Desktop);
         }
         assert!(app.shown == Page::Wave && !app.backend.wave);
         app.click(160., 342.);
@@ -2345,16 +2651,17 @@ mod tests {
     }
     #[test]
     fn volume_stays_open_between_speaker_and_handle() {
-        for x in 310..=414 {
+        for x in 340..430 {
             assert!(volume_hover(x as f32, 116.));
         }
-        assert!(!volume_hover(272., 116.));
+        assert!(!volume_hover(316., 116.));
+        assert!(!volume_hover(430., 116.));
         assert!(!volume_hover(348., 79.));
     }
     #[test]
     fn clamps_drag_outside_window() {
         assert_eq!(volume(20.), 0.);
-        assert_eq!(volume(371.5), 0.5);
+        assert_eq!(volume(385.), 0.5);
         assert_eq!(volume(450.), 1.);
         assert_eq!(row(235.), None);
         assert_eq!(row(236.), Some(0));

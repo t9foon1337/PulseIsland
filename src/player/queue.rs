@@ -1,4 +1,5 @@
-use super::{After, Cmd, ListKind, Source, Track};
+use super::{After, Cmd, Repeat, Source, Track};
+use rand::Rng;
 
 // The engine exposes only the next 30 rows, never its back stack. Keep the
 // complete local list in playback order, independent of the open library page.
@@ -8,6 +9,9 @@ pub(super) struct Queue {
     pub(super) rows: Vec<Track>,
     pub(super) at: usize,
     pub(super) start: usize,
+    pub(super) repeat: Repeat,
+    // Shuffled row -> original slot. IDs alone cannot distinguish duplicates.
+    pub(super) order: Vec<usize>,
 }
 
 pub(super) fn same(a: &Track, b: &Track) -> bool {
@@ -31,23 +35,48 @@ impl Queue {
         }
     }
 
-    fn loops(&self) -> bool {
-        matches!(
-            self.source,
-            Source::List {
-                kind: ListKind::Playlist | ListKind::Likes | ListKind::Album | ListKind::Artist,
-                ..
-            }
-        )
+    pub(super) fn list(&self) -> bool {
+        matches!(self.source, Source::List { .. })
     }
 
-    // PlayList rotates the first pass, then loops in original album/list order.
+    pub(super) fn mix(&mut self, from_start: bool) {
+        let n = self.rows.len();
+        self.order.clear();
+        self.order.extend(0..n);
+        let first = if from_start { 0 } else { self.at + 1 };
+        let mut rng = rand::rng();
+        for i in (first + 1..n).rev() {
+            let j = rng.random_range(first..=i);
+            self.rows.swap(i, j);
+            self.order.swap(i, j);
+        }
+    }
+
+    pub(super) fn unmix(&mut self) {
+        self.at = self.order[self.at];
+        for i in 0..self.order.len() {
+            while self.order[i] != i {
+                let j = self.order[i];
+                self.rows.swap(i, j);
+                self.order.swap(i, j);
+            }
+        }
+        self.order.clear();
+    }
+
+    // PlayList rotates the first pass; Repeat::All then uses the supplied order.
     // Jump over the already played prefix instead of moving it to the tail.
     pub(super) fn playback(&self) -> (Cmd, Option<usize>) {
-        let (tracks, start, after, jump) = if self.loops() {
+        let (tracks, start, after, jump) = if self.list() {
             let mut tracks = self.rows.clone();
-            tracks.rotate_right(self.start);
-            (tracks, self.start, After::Loop, self.at.checked_sub(1))
+            let start = if self.order.is_empty() { self.start } else { 0 };
+            tracks.rotate_right(start);
+            (
+                tracks,
+                start,
+                After::Wave(Source::Wave),
+                self.at.checked_sub(1),
+            )
         } else {
             let station = if self.source.station().is_some() {
                 self.source.clone()
@@ -75,7 +104,7 @@ impl Queue {
             };
         }
         let matches = |t: &Track| same(t, current);
-        let first = if self.start == 0 {
+        let first = if self.start == 0 || !self.order.is_empty() {
             0
         } else {
             self.rows.len() - self.start
@@ -85,16 +114,30 @@ impl Queue {
         let advance_duplicate = tail.len() == upcoming.len() + 2
             && tail.first().is_some_and(matches)
             && tail.get(1).is_some_and(matches);
-        if advance_duplicate {
+        if self.repeat == Repeat::All
+            && tail.len() == 1
+            && self.rows.get(first).is_some_and(matches)
+            && upcoming.len() == (self.rows.len() - 1).min(30)
+        {
+            if self.order.is_empty() {
+                self.rows.rotate_right(self.start);
+                self.start = 0;
+            }
+            self.at = 0;
+        } else if advance_duplicate {
             self.at += 1;
         } else if !tail.first().is_some_and(matches) {
             if let Some(skip) = tail.iter().position(matches) {
                 self.at += skip;
-            } else if self.loops() && self.rows.get(first).is_some_and(matches) {
+            } else if self.list()
+                && self.order.is_empty()
+                && self.rows.get(first).is_some_and(matches)
+            {
                 self.rows.rotate_right(self.start);
                 self.start = 0;
                 self.at = 0;
-            } else if self.loops() {
+            } else if self.list() {
+                self.order.clear();
                 self.rows.clear();
                 self.start = 0;
                 self.at = 0;
@@ -106,7 +149,7 @@ impl Queue {
                 self.rows.push(current.clone());
             }
         }
-        if !self.loops() && self.at > 500 {
+        if !self.list() && self.at > 500 {
             self.rows.drain(..self.at - 500);
             self.at = 500;
         }
@@ -117,6 +160,7 @@ impl Queue {
             return;
         }
         self.rows.truncate(self.at + 1);
+        self.order.clear();
         self.rows.extend(upcoming);
         self.start = 0;
     }
@@ -124,6 +168,7 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ListKind;
     use super::*;
     fn track(id: &str) -> Track {
         yamusic_core::api::parse_track(&serde_json::json!({"id":id,"title":id})).unwrap()
@@ -195,7 +240,7 @@ mod tests {
             source: source.clone(),
             tracks: (0..72).map(|i| track(&i.to_string())).collect(),
             start: 20,
-            after: After::Loop,
+            after: After::Wave(Source::Wave),
         });
         q.observe(
             &source,
@@ -207,7 +252,7 @@ mod tests {
             Cmd::PlayList {
                 tracks,
                 start,
-                after: After::Loop,
+                after: After::Wave(Source::Wave),
                 ..
             },
             jump,
@@ -216,6 +261,7 @@ mod tests {
             panic!()
         };
         assert_eq!((tracks[0].id.as_str(), start, jump), ("0", 20, Some(0)));
+        q.repeat = Repeat::All;
         q.observe(&source, &track("19"), vec![]);
         q.observe(
             &source,
@@ -227,9 +273,47 @@ mod tests {
             source: source.clone(),
             tracks: vec![track("a"), track("a"), track("b")],
             start: 0,
-            after: After::Loop,
+            after: After::Wave(Source::Wave),
         });
         q.observe(&source, &track("a"), vec![track("b")]);
         assert_eq!(q.at, 1);
+    }
+
+    #[test]
+    fn mixing_preserves_history_duplicates_and_the_full_unpublished_tail() {
+        let mut q = Queue {
+            source: Source::List {
+                kind: ListKind::Album,
+                id: "9".into(),
+                title: "A".into(),
+            },
+            rows: (0..80).map(|i| track(&(i / 2).to_string())).collect(),
+            at: 5,
+            start: 17,
+            repeat: Repeat::All,
+            ..Queue::default()
+        };
+        q.mix(false);
+        assert_eq!(&q.order[..6], &[0, 1, 2, 3, 4, 5]);
+        let (Cmd::PlayList { tracks, start, .. }, jump) = q.playback() else {
+            panic!()
+        };
+        assert_eq!((start, jump, tracks.len()), (0, Some(4), 80));
+        assert!(tracks
+            .iter()
+            .zip(&q.order)
+            .all(|(t, i)| t.id == (i / 2).to_string()));
+        q.at = 79;
+        q.observe(&q.source.clone(), &tracks[0], tracks[1..31].to_vec());
+        assert_eq!((q.at, q.rows.len()), (0, 80));
+        q.at = 38;
+        let slot = q.order[38];
+        q.unmix();
+        assert_eq!((q.at, q.start), (slot, 17));
+        assert!(q
+            .rows
+            .iter()
+            .enumerate()
+            .all(|(i, t)| t.id == (i / 2).to_string()));
     }
 }

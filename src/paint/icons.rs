@@ -49,6 +49,24 @@ pub(super) fn path(key: &str) -> Option<&'static Path> {
             }
         }),
         "\u{e8b1}" => icon!(shuffle),
+        "repeat" => icon!(repeat),
+        "repeat-one" => icon!(|p| {
+            repeat(p);
+            // Flat caps leave a clear gap to the arrows even below 20 px.
+            p.move_to(9.1, 10.1);
+            p.line_to(12., 8.45);
+            p.line_to(13.9, 8.45);
+            p.line_to(13.9, 15.55);
+            p.line_to(11.45, 15.55);
+            p.line_to(11.45, 11.25);
+            p.line_to(9.9, 12.1);
+            p.close();
+        }),
+        "search" => icon!(|p| {
+            p.push_circle(10., 10., 8.8);
+            p.push_circle(10., 10., 5.4);
+            line(p, &[(17.3, 17.3), (21., 21.)], 3.8);
+        }),
         "\u{e77b}" => icon!(|p| {
             p.push_circle(12., 6.5, 5.5);
             p.move_to(2., 20.);
@@ -368,6 +386,33 @@ fn shuffle(p: &mut PathBuilder) {
     p.close();
 }
 
+fn repeat(p: &mut PathBuilder) {
+    let mut b = PathBuilder::new();
+    b.move_to(1., 12.25);
+    b.line_to(1., 10.25);
+    b.cubic_to(1., 6.5, 4., 3.5, 7.75, 3.5);
+    b.line_to(16.5, 3.5);
+    b.line_to(16.5, 1.75);
+    b.quad_to(16.5, -0.5, 18.5, 1.25);
+    b.line_to(22.5, 4.25);
+    b.quad_to(23.75, 5.25, 22.5, 6.25);
+    b.line_to(18.5, 9.25);
+    b.quad_to(16.5, 11., 16.5, 8.75);
+    b.line_to(16.5, 7.);
+    b.line_to(7.75, 7.);
+    b.cubic_to(5.95, 7., 4.5, 8.45, 4.5, 10.25);
+    b.line_to(4.5, 12.25);
+    b.cubic_to(4.5, 14.6, 1., 14.6, 1., 12.25);
+    b.close();
+    let arrow = b.finish().unwrap();
+    p.push_path(&arrow);
+    p.push_path(
+        &arrow
+            .transform(Transform::from_rotate_at(180., 12., 12.))
+            .unwrap(),
+    );
+}
+
 fn spark(p: &mut PathBuilder, x: f32, y: f32, r: f32) {
     p.move_to(x, y - r);
     for (u, v) in [(0., -1.), (1., 0.), (0., 1.), (-1., 0.)] {
@@ -580,6 +625,9 @@ mod tests {
             "\u{e72c}",
             "\u{e8d6}",
             "\u{e8b1}",
+            "repeat",
+            "repeat-one",
+            "search",
             "\u{e77b}",
             "\u{e93c}",
             "\u{e7f5}",

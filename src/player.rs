@@ -39,6 +39,9 @@ pub enum Action {
     Wheel(usize),
     Playlist(usize),
     PlayTrack(usize),
+    MixPlaylist,
+    Shuffle,
+    Repeat,
     Jump(usize),
     Like,
     Refresh,
@@ -50,9 +53,11 @@ pub enum Action {
 }
 
 type Result<T, E = &'static str> = std::result::Result<T, E>;
-type Job<T> = Option<Receiver<Result<T>>>;
+pub(crate) type Job<T> = Option<Receiver<Result<T>>>;
 
-fn background<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Job<T> {
+pub(crate) fn background<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Job<T> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(f());
@@ -60,7 +65,7 @@ fn background<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static)
     Some(rx)
 }
 
-fn completed<T>(job: &mut Job<T>) -> Option<Result<T>> {
+pub(crate) fn completed<T>(job: &mut Job<T>) -> Option<Result<T>> {
     let result = match job.as_ref()?.try_recv() {
         Ok(result) => result,
         Err(TryRecvError::Empty) => return None,
@@ -361,18 +366,21 @@ fn shake_label(name: &str) -> bool {
         .eq("встряхнутьмоюволну".chars())
 }
 
+pub(crate) fn primary_artist(track: &Track) -> Option<&yamusic_core::api::Named> {
+    track
+        .artist_list
+        .iter()
+        .flat_map(|a| std::iter::once(a).chain(&a.decomposed))
+        .find(|a| !a.various && !a.id.trim().is_empty())
+}
+
 fn song_wave(track: Option<&Track>, by_artist: bool) -> Result<Source> {
     let track = track.ok_or("Сначала включите трек")?;
     if track.is_nonmusic() || track.id.trim().is_empty() {
         return Err("Волна недоступна. Выберите музыкальный трек");
     }
     if by_artist {
-        let artist = track
-            .artist_list
-            .iter()
-            .flat_map(|a| std::iter::once(a).chain(&a.decomposed))
-            .find(|a| !a.various && !a.id.trim().is_empty())
-            .ok_or("Исполнитель недоступен. Выберите другой трек")?;
+        let artist = primary_artist(track).ok_or("Исполнитель недоступен. Выберите другой трек")?;
         Ok(Source::Seed {
             station: target::artist(&artist.id),
             header: "Моя волна по исполнителю".into(),
@@ -510,6 +518,44 @@ impl Backend {
             }
             Source::Wave => "Моя волна",
         }
+    }
+
+    pub fn can_repeat_list(&self) -> bool {
+        self.queue.list()
+            && (!matches!(
+                self.queue.source,
+                Source::List {
+                    kind: ListKind::Tracks,
+                    ..
+                }
+            ) || self.queue.rows.len() > 1)
+    }
+
+    pub fn can_shuffle(&self) -> bool {
+        self.queue.list() && self.queue.rows.len() > 1
+    }
+
+    pub fn shuffle_on(&self) -> bool {
+        !self.queue.order.is_empty()
+    }
+
+    pub fn repeat(&self) -> Repeat {
+        self.queue.repeat
+    }
+
+    #[cfg(test)]
+    pub fn test_playlist(&mut self, tracks: Vec<Track>, at: usize) {
+        self.ready = true;
+        self.wave = false;
+        self.keys = vec!["1:3".into()];
+        self.playlists = vec!["Мне нравится".into()];
+        self.opened = Some(0);
+        self.current_list = Some(0);
+        self.id = tracks[at].id.clone();
+        self.current = Some(tracks[at].clone());
+        self.tracks = tracks;
+        self.queue.begin(&self.play_track(0).unwrap());
+        self.queue.at = at;
     }
 
     #[cfg(test)]
@@ -650,8 +696,47 @@ impl Backend {
             source,
             tracks: self.tracks.clone(),
             start,
-            after: After::Loop,
+            after: After::Wave(Source::Wave),
         })
+    }
+
+    pub fn play_catalog(&mut self, source: Source, tracks: &[Track], start: usize) {
+        if !self.ready || start >= tracks.len() {
+            return;
+        }
+        self.cancel_replay();
+        self.finish_sleep_pause();
+        self.start(Cmd::PlayList {
+            source,
+            tracks: tracks.to_vec(),
+            start,
+            after: After::Wave(Source::Wave),
+        });
+        self.feedback();
+    }
+
+    fn shuffle(&mut self) {
+        // The native Shuffle command publishes only 30 rows, not its permutation.
+        // Keep one full order for playback, scrolling, jumps and restart.
+        if self.shuffle_on() {
+            self.queue.unmix();
+        } else {
+            self.queue.mix(false);
+        }
+        let (cmd, jump) = self.queue.playback();
+        self.pending_jump = jump;
+        if self.pending.is_some() {
+            self.pending = Some(cmd);
+            return;
+        }
+        let Some(player) = &self.player else { return };
+        let state = player.state();
+        let paused = self.requested_pause.unwrap_or(state.paused);
+        if self.moment.is_none() {
+            self.moment = Some((self.queue.rows[self.queue.at].id.clone(), state.position));
+            self.stay_paused = paused;
+        }
+        self.begin_playback(cmd);
     }
 
     pub fn replay(&mut self, id: &str, at: f32) {
@@ -877,6 +962,8 @@ impl Backend {
                 | Action::Playlist(_)
                 | Action::Refresh
                 | Action::Like
+                | Action::Shuffle
+                | Action::Repeat
                 | Action::Volume(_)
         ) {
             self.cancel_replay();
@@ -948,6 +1035,33 @@ impl Backend {
                 Ok(cmd) => self.start(cmd),
                 Err(error) => self.notice(error),
             },
+            Action::MixPlaylist if self.tracks.len() > 1 => match self.play_track(0) {
+                Ok(cmd) => {
+                    let Cmd::PlayList { source, tracks, .. } = cmd else {
+                        unreachable!()
+                    };
+                    self.queue = Queue {
+                        source,
+                        rows: tracks,
+                        ..Queue::default()
+                    };
+                    self.queue.mix(true);
+                    self.pending_jump = None;
+                    self.begin_playback(self.queue.playback().0);
+                }
+                Err(error) => self.notice(error),
+            },
+            Action::Shuffle if self.can_shuffle() => self.shuffle(),
+            Action::Repeat if !self.id.is_empty() => {
+                self.queue.repeat = match self.queue.repeat {
+                    Repeat::Off if self.can_repeat_list() => Repeat::All,
+                    Repeat::Off | Repeat::All => Repeat::One,
+                    Repeat::One => Repeat::Off,
+                };
+                if let Some(player) = &self.player {
+                    player.send(Cmd::Repeat(self.queue.repeat));
+                }
+            }
             Action::Jump(index) => self.jump(index),
             Action::Like => {
                 if let (Some(player), Some(track)) = (&self.player, &self.current) {
@@ -1161,9 +1275,12 @@ impl Backend {
         }
         if let Some(command) = self.pending.take() {
             self.last_error = state.error.as_ref().map(|(_, at)| *at);
-            if state.repeat != Repeat::Off {
-                player.send(Cmd::Repeat(Repeat::Off));
+            // Pause and replace in the same command batch; never seek the previous stream.
+            if self.moment.is_some() && !self.requested_pause.unwrap_or(state.paused) {
+                player.send(Cmd::PlayPause);
+                self.requested_pause = Some(true);
             }
+            // An earlier device may have left native shuffle enabled at login.
             if state.shuffle {
                 player.send(Cmd::Shuffle(false));
             }
@@ -1185,6 +1302,8 @@ impl Backend {
                     player.send(Cmd::Jump(index));
                 }
             }
+            // The core rejects All while still on a station, so apply it after PlayList.
+            player.send(Cmd::Repeat(self.queue.repeat));
             if wave && !restored && state.track.is_some() {
                 // Wave fetches asynchronously; discard the old paused track before Resume.
                 player.send(Cmd::Next);
@@ -1414,6 +1533,32 @@ mod tests {
                 ("89:3".into(), "Три".into(), Some("three/%%".into())),
             ]
         );
+    }
+
+    #[test]
+    fn catalog_and_live_modes_keep_the_selected_song_and_reset_on_wave() {
+        let mut b = Backend::default();
+        b.test_playlist(vec![track("a"), track("b"), track("c")], 1);
+        b.action(Action::Repeat);
+        b.action(Action::Shuffle);
+        assert!(b.shuffle_on() && b.repeat() == Repeat::All);
+        assert_eq!(b.queue()[b.queue_index()].id, "b");
+        b.action(Action::Shuffle);
+        assert_eq!(b.queue()[2].id, "c");
+        b.action(Action::Repeat);
+        assert_eq!(b.repeat(), Repeat::One);
+        let source = Source::List {
+            kind: ListKind::Artist,
+            id: "2".into(),
+            title: "Два".into(),
+        };
+        b.play_catalog(source, &[track("d"), track("e")], 1);
+        assert_eq!((b.queue_title(), b.queue()[0].id.as_str()), ("Два", "e"));
+        assert_eq!(b.tracks[0].id, "a");
+        b.action(Action::Repeat);
+        assert_eq!(b.repeat(), Repeat::All);
+        b.action(Action::Wave);
+        assert!(!b.can_shuffle() && b.repeat() == Repeat::Off);
     }
 
     #[test]

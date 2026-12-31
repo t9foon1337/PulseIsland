@@ -172,18 +172,30 @@ impl Canvas<'_> {
         self.text(face, size, txt, x + dx, cy, w, color);
     }
     pub fn icon(&mut self, txt: &str, x: f32, cy: f32, size: f32, color: u32) {
+        self.rotated_icon(txt, x, cy, size, color, 0.);
+    }
+
+    #[inline]
+    pub fn rotated_icon(&mut self, key: &str, x: f32, cy: f32, size: f32, color: u32, angle: f32) {
         if size <= 0. || self.opacity <= 0. {
             return;
         }
-        let Some(path) = icons::path(txt) else { return };
+        let Some(path) = icons::path(key) else { return };
         let s = size * self.scale / 24.;
+        let (dx, dy) = if angle == 0. {
+            (s, 0.)
+        } else {
+            let (sin, cos) = angle.sin_cos();
+            (s * cos, s * sin)
+        };
+        // Keep the 24-unit viewbox centered on (x, cy) throughout the turn.
         let transform = Transform::from_row(
-            s,
-            0.,
-            0.,
-            s,
-            x * self.scale - 12. * s,
-            cy * self.scale - 12. * s,
+            dx,
+            dy,
+            -dy,
+            dx,
+            x * self.scale - 12. * (dx - dy),
+            cy * self.scale - 12. * (dx + dy),
         );
         let paint = self.brush(self.tint(color));
         self.buf
@@ -403,6 +415,49 @@ mod tests {
             assert!(x1 > x0 && y1 > y0);
             assert!(((x0 + x1 + 1) as f32 / 2. - 23. * scale).abs() <= 1.);
             assert!(((y0 + y1 + 1) as f32 / 2. - 22. * scale).abs() <= 1.);
+        }
+    }
+
+    #[test]
+    fn repeat_one_keeps_a_distinct_digit_through_a_centered_quarter_turn() {
+        let mut fonts = Fonts::new();
+        for size in [19., 20., 21.] {
+            let mut buf = Pixmap::new(72, 24).unwrap();
+            let mut c = Canvas {
+                buf: &mut buf,
+                fonts: &mut fonts,
+                scale: 1.,
+                opacity: 1.,
+                light: false,
+            };
+            c.icon("repeat", 12., 12., size, WHITE);
+            c.icon("repeat-one", 36., 12., size, WHITE);
+            c.rotated_icon(
+                "repeat-one",
+                60.,
+                12.,
+                size,
+                WHITE,
+                std::f32::consts::FRAC_PI_2,
+            );
+            let alpha = |x, y| buf.pixel(x, y).unwrap().alpha();
+            // Both shafts and bends stay opposite each other around the pivot.
+            for (x, y) in [(11, 6), (12, 17), (4, 11), (19, 12)] {
+                assert!(alpha(x, y) > 128);
+                assert!(alpha(48 + 23 - y, x) > 128);
+            }
+            // The flag and stem of the 1, before and after clockwise rotation.
+            for (x, y) in [(10, 10), (12, 10), (12, 11), (12, 12), (12, 13)] {
+                assert_eq!(alpha(x, y), 0);
+                assert!(alpha(24 + x, y) > 128, "digit at {size}px ({x},{y})");
+                assert!(
+                    alpha(48 + 23 - y, x) > 128,
+                    "rotated digit at {size}px ({x},{y})"
+                );
+            }
+            for y in [8, 15] {
+                assert!(alpha(36, y) < 96 && alpha(48 + 23 - y, 12) < 96);
+            }
         }
     }
 
