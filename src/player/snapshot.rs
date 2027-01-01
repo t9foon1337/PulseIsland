@@ -113,12 +113,15 @@ fn valid(queue: &Queue, position: f32) -> bool {
         })
 }
 
-fn public_cover(uri: &str) -> bool {
+pub(crate) fn public_cover(uri: &str) -> bool {
     let uri = uri
         .trim_start_matches("https://")
         .trim_start_matches("http://");
-    (uri.starts_with("avatars.yandex.net/") || uri.starts_with("avatars.mds.yandex.net/"))
+    (uri.starts_with("avatars.yandex.net/")
+        || uri.starts_with("avatars.mds.yandex.net/")
+        || uri.starts_with("music-avatars.music.yandex.net/"))
         && !uri.contains(['?', '#', '\\'])
+        && !uri.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn artist_json(a: &Named) -> Value {
@@ -336,7 +339,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("pulse-playback-{}.json", std::process::id()));
         let mut song = parse_track(&json!({
             "id": 7, "title": "Север", "version": "Live", "durationMs": 135000,
-            "explicit": true, "coverUri": "avatars.yandex.net/get-music-content/42/%%",
+            "explicit": true, "coverUri": "music-avatars.music.yandex.net/get-music-content/42/%%",
             "albums": [{"id": 12, "title": "Зима", "year": 2025, "trackPosition": {"index": 3}}],
             "artists": [{"id": 32, "name": "Шум", "decomposed": [" & ", {"id": 33, "name": "Снег"}]},
                         {"id": 34, "name": "Ветер"}],

@@ -2,6 +2,7 @@ mod queue;
 mod snapshot;
 
 use queue::Queue;
+pub(crate) use snapshot::public_cover;
 use std::{
     collections::HashSet,
     fs, io,
@@ -366,7 +367,7 @@ fn shake_label(name: &str) -> bool {
         .eq("встряхнутьмоюволну".chars())
 }
 
-pub(crate) fn primary_artist(track: &Track) -> Option<&yamusic_core::api::Named> {
+fn primary_artist(track: &Track) -> Option<&yamusic_core::api::Named> {
     track
         .artist_list
         .iter()
@@ -494,8 +495,23 @@ impl Backend {
             .map(|(text, _)| text)
     }
 
-    pub fn track(&self) -> Option<Track> {
-        self.current.clone()
+    pub fn track(&self) -> Option<&Track> {
+        self.current.as_ref()
+    }
+
+    pub fn remember_cover(&mut self, uri: String) {
+        let Some(track) = &mut self.current else {
+            return;
+        };
+        if let Some(row) = self
+            .queue
+            .rows
+            .get_mut(self.queue.at)
+            .filter(|row| queue::same(row, track))
+        {
+            row.cover = Some(uri.clone());
+        }
+        track.cover = Some(uri);
     }
 
     pub fn queue(&self) -> &[Track] {
@@ -1380,6 +1396,11 @@ impl Backend {
             != state.track.as_ref().map(|t| (&t.id, &t.album_id))
         {
             self.current = state.track;
+            if let Some(t) = &mut self.current {
+                if t.cover.is_none() {
+                    t.cover.clone_from(&self.queue.rows[self.queue.at].cover);
+                }
+            }
             self.id.clear();
             if let Some(t) = &self.current {
                 self.id.push_str(&t.id);

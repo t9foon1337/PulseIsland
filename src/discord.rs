@@ -19,6 +19,7 @@ use yamusic_core::api::Track;
 
 // Public application ID from yamusic-rs/src/platform/discord.rs, not a credential.
 const APP_ID: &str = "1570815647133474856";
+const APP_NAME: &str = "Pulse Island";
 // https://docs.discord.com/developers/developer-tools/game-sdk#updateactivity
 const RATE_MAX: usize = 5;
 const WINDOW: Duration = Duration::from_secs(20);
@@ -56,8 +57,16 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+struct LastActivity {
+    id: String,
+    cover: Option<String>,
+    album_title: String,
+    start: u64,
+    length: u64,
+}
+
 pub struct Presence {
-    last: Option<(String, u64, u64)>,
+    last: Option<LastActivity>,
     tx: Option<Sender<Value>>,
     status: Arc<AtomicU8>,
     worker: Option<JoinHandle<()>>,
@@ -123,15 +132,24 @@ impl Presence {
         } else {
             elapsed
         });
-        // Discord advances its own clock. Only resync on a seek, track or duration change.
-        if self.last.as_ref().is_some_and(|(id, at, len)| {
-            id == &song.id
-                && at.abs_diff(start) < 750
-                && (*len == length || (*len != 0 && length != 0 && len.abs_diff(length) < 100))
+        // Discord advances its own clock, but artwork can arrive after playback starts.
+        if self.last.as_ref().is_some_and(|last| {
+            last.id == song.id
+                && last.cover == song.cover
+                && last.album_title == song.album_title
+                && last.start.abs_diff(start) < 750
+                && (last.length == length
+                    || (last.length != 0 && length != 0 && last.length.abs_diff(length) < 100))
         }) {
             return;
         }
-        self.last = Some((song.id.clone(), start, length));
+        self.last = Some(LastActivity {
+            id: song.id.clone(),
+            cover: song.cover.clone(),
+            album_title: song.album_title.clone(),
+            start,
+            length,
+        });
         let _ = tx.send(activity(song, start, length));
     }
 }
@@ -157,9 +175,9 @@ fn text(s: &str, fallback: &str) -> String {
 
 fn activity(song: &Track, start: u64, length: u64) -> Value {
     let mut value = json!({
-        "name": "Яндекс Музыка", // Listening service label, not a change of client ID.
+        "name": APP_NAME,
         "type": 2, // Listening
-        "status_display_type": 2, // show details instead of the application name
+        "status_display_type": 0, // Name in the member list; details and state on the card.
         "details": text(&song.title, "Без названия"),
         "state": text(&song.artists, "Неизвестный исполнитель"),
         "timestamps": { "start": start },
@@ -167,18 +185,36 @@ fn activity(song: &Track, start: u64, length: u64) -> Value {
     if length > 0 {
         value["timestamps"]["end"] = json!(start.saturating_add(length));
     }
-    if let Some(url) = song.cover_url(400).filter(|url| {
-        (url.starts_with("https://avatars.yandex.net/")
-            || url.starts_with("https://avatars.mds.yandex.net/"))
-            && url.len() <= 256
-            && !url.contains(['?', '#'])
-    }) {
+    if let Some(url) = song
+        .cover_url(400)
+        .filter(|url| url.len() <= 256 && crate::player::public_cover(url))
+    {
         value["assets"] = json!({
             "large_image": url,
-            "large_text": text(&song.album_title, "Яндекс Музыка"),
+            "large_text": text(&song.album_title, APP_NAME),
         });
     }
     value
+}
+
+// Only simplify the rejected activity. One bad image must not disable art on later songs.
+fn simplify_activity(activity: &mut Value, message: &str) -> bool {
+    let Some(fields) = activity.as_object_mut() else {
+        return false;
+    };
+    if message.contains("assets")
+        || message.contains("large_image")
+        || message.contains("large_text")
+    {
+        return fields.remove("assets").is_some();
+    }
+    if message.contains("status_display_type") {
+        return fields.remove("status_display_type").is_some();
+    }
+    // Older clients may reject the name overrides without naming the offending field.
+    let name = fields.remove("name");
+    let display = fields.remove("status_display_type");
+    name.is_some() || display.is_some() || fields.remove("assets").is_some()
 }
 
 #[derive(Default)]
@@ -251,7 +287,6 @@ struct Pipe {
     nonce: u64,
     pending: Option<Instant>,
     clearing: bool,
-    basic: bool,
 }
 
 impl Pipe {
@@ -277,7 +312,6 @@ impl Pipe {
             nonce: 0,
             pending: None,
             clearing: false,
-            basic: false,
         };
         pipe.send(0, &json!({"v": 1, "client_id": app_id}))?;
         Ok(pipe)
@@ -298,19 +332,11 @@ impl Pipe {
     fn publish(&mut self, activity: &Value) -> io::Result<()> {
         self.nonce += 1;
         self.clearing = activity.is_null();
-        let mut cmd = json!({
+        let cmd = json!({
             "cmd": "SET_ACTIVITY",
             "args": {"pid": std::process::id(), "activity": activity},
             "nonce": self.nonce.to_string(),
         });
-        if self.basic {
-            // Older clients may reject extended fields. Never downgrade to Playing.
-            if let Some(fields) = cmd["args"]["activity"].as_object_mut() {
-                fields.remove("name");
-                fields.remove("status_display_type");
-                fields.remove("assets");
-            }
-        }
         self.send(1, &cmd)
     }
 
@@ -380,10 +406,15 @@ impl Pipe {
                 if reply["evt"] == "ERROR" {
                     // A late rejection of a superseded song must not downgrade its replacement.
                     if out.due.is_none() {
-                        if self.basic || self.clearing || reply["data"]["code"] != 4000 {
+                        let error = &reply["data"];
+                        if error["code"] != 4000
+                            || !simplify_activity(
+                                &mut out.latest,
+                                error["message"].as_str().unwrap_or_default(),
+                            )
+                        {
                             return Err(REJECTED);
                         }
-                        self.basic = true;
                         out.due = Some(Instant::now());
                     }
                 } else if self.clearing {
@@ -574,6 +605,17 @@ mod tests {
         assert!(out.latest.is_null());
     }
 
+    fn offline_presence() -> (Presence, Receiver<Value>) {
+        let (tx, rx) = mpsc::channel();
+        let presence = Presence {
+            tx: Some(tx),
+            last: None,
+            status: Arc::new(AtomicU8::new(IDLE)),
+            worker: None,
+        };
+        (presence, rx)
+    }
+
     #[test]
     fn listening_shows_song_artist_album_and_clock_after_seek() {
         let song = parse_track(&json!({
@@ -582,18 +624,12 @@ mod tests {
             "coverUri": "avatars.yandex.net/get-music-content/42/%%"
         }))
         .unwrap();
-        let (tx, rx) = mpsc::channel();
-        let mut presence = Presence {
-            tx: Some(tx),
-            last: None,
-            status: Arc::new(AtomicU8::new(IDLE)),
-            worker: None,
-        };
+        let (mut presence, rx) = offline_presence();
         presence.update_at(Some(&song), 10.0, 0.0, 1_000_000);
         let a = rx.try_recv().unwrap();
         assert_eq!(a["type"], 2);
-        assert_eq!(a["name"], "Яндекс Музыка");
-        assert_eq!(a["status_display_type"], 2);
+        assert_eq!(a["name"], "Pulse Island");
+        assert_eq!(a["status_display_type"], 0);
         assert_eq!(a["details"], "Север");
         assert_eq!(a["state"], "Шум");
         assert_eq!(a["assets"]["large_text"], "Зима");
@@ -612,8 +648,61 @@ mod tests {
     }
 
     #[test]
-    fn unknown_duration_and_private_cover_are_not_published() {
+    fn late_cover_and_album_refresh_the_same_song_without_a_seek() {
+        let mut song = parse_track(&json!({"id": 12, "title": "Север"})).unwrap();
+        let (mut presence, rx) = offline_presence();
+        presence.update_at(Some(&song), 1.0, 180.0, 10_000);
+        let first = rx.try_recv().unwrap();
+        assert!(first.get("assets").is_none());
+
+        song.cover = Some("music-avatars.music.yandex.net/get-music-content/42/%%".into());
+        presence.update_at(Some(&song), 2.0, 180.0, 11_000);
+        let art = rx.try_recv().unwrap();
+        assert_eq!(art["timestamps"], first["timestamps"]);
+        assert_eq!(art["assets"]["large_text"], "Pulse Island");
+        assert_eq!(
+            art["assets"]["large_image"],
+            "https://music-avatars.music.yandex.net/get-music-content/42/400x400"
+        );
+
+        song.album_title = "Зима".into();
+        presence.update_at(Some(&song), 3.0, 180.0, 12_000);
+        assert_eq!(rx.try_recv().unwrap()["assets"]["large_text"], "Зима");
+        presence.update_at(Some(&song), 4.0, 180.0, 13_000);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn invalid_fields_do_not_discard_unrelated_listening_details() {
         let song = parse_track(&json!({
+            "id": 12, "title": "Север", "artists": [{"name": "Шум"}],
+            "coverUri": "avatars.mds.yandex.net/get-music-content/42/%%"
+        }))
+        .unwrap();
+        let mut a = activity(&song, 1000, 5000);
+        assert!(simplify_activity(&mut a, "activity.status_display_type"));
+        assert!(a.get("status_display_type").is_none());
+        assert!(a["assets"]["large_image"].is_string());
+        assert!(simplify_activity(&mut a, "activity.assets.large_image"));
+        assert!(a.get("assets").is_none());
+        assert_eq!(a["name"], "Pulse Island");
+        assert!(!simplify_activity(&mut a, "activity.assets.large_image"));
+
+        let mut legacy = activity(&song, 1000, 5000);
+        assert!(simplify_activity(&mut legacy, "Invalid payload"));
+        assert!(legacy.get("name").is_none());
+        assert!(legacy["assets"]["large_image"].is_string());
+        assert!(simplify_activity(&mut legacy, "Invalid payload"));
+        assert!(!simplify_activity(&mut legacy, "Invalid payload"));
+        assert_eq!(legacy["type"], 2);
+        assert_eq!(legacy["details"], "Север");
+        assert_eq!(legacy["state"], "Шум");
+        assert_eq!(legacy["timestamps"], json!({"start": 1000, "end": 6000}));
+    }
+
+    #[test]
+    fn unknown_duration_and_private_or_oversized_covers_are_not_published() {
+        let mut song = parse_track(&json!({
             "id": 14, "title": format!("а{}", "界".repeat(60)),
             "coverUri": "avatars.yandex.net/get-music-content/42/%%?private=1"
         }))
@@ -622,5 +711,7 @@ mod tests {
         assert_eq!(a["timestamps"], json!({"start": 1000}));
         assert!(a.get("assets").is_none());
         assert_eq!(a["details"], format!("а{}", "界".repeat(42)));
+        song.cover = Some(format!("avatars.yandex.net/{}/%%", "a".repeat(224)));
+        assert!(activity(&song, 1000, 0).get("assets").is_none());
     }
 }

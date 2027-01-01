@@ -146,7 +146,7 @@ enum Drag {
     Color { hue: bool },
 }
 enum Update {
-    Art(String, Option<Art>),
+    Art(String, Option<String>, Option<Art>),
     Thumbnail(String, Option<Art>),
     Lines(String, Result<Vec<Line>, String>),
 }
@@ -919,9 +919,13 @@ impl Island {
             }
         }
         self.mouse = mouse;
-        let changed = self.song.as_ref().map_or("", |t| &t.id) != self.backend.id;
+        let changed = match (&self.song, self.backend.track()) {
+            (Some(old), Some(new)) => old.id != new.id || old.album_id != new.album_id,
+            (None, None) => false,
+            _ => true,
+        };
         if changed {
-            self.song = self.backend.track();
+            self.song = self.backend.track().cloned();
             self.last_art = self.art.take();
             self.motion.change = 1.;
             self.motion.art = 0.;
@@ -931,11 +935,33 @@ impl Island {
             self.requested = false;
             self.captions = Captions::default();
             if let Some(t) = &self.song {
-                if let Some(uri) = t.cover.clone() {
-                    let id = t.id.clone();
+                let id = t.full_id();
+                let has_album = t.album_id.is_some();
+                let missing = t.cover.is_none();
+                let cover = t.cover.clone();
+                let api = if missing { self.backend.api() } else { None };
+                if cover.is_some() || api.is_some() {
                     let tx = self.tx.clone();
                     thread::spawn(move || {
-                        let _ = tx.send(Update::Art(id, glass::cover(&uri)));
+                        // Older saved queues omitted the desktop CDN. Recover only the current track.
+                        let uri = cover.or_else(|| {
+                            api?.tracks(std::slice::from_ref(&id))
+                                .ok()?
+                                .into_iter()
+                                .find(|t| {
+                                    if has_album {
+                                        t.full_id() == id
+                                    } else {
+                                        t.id == id
+                                    }
+                                })?
+                                .cover
+                                .filter(|s| crate::player::public_cover(s))
+                        });
+                        if let Some(uri) = uri {
+                            let art = glass::cover(&uri);
+                            let _ = tx.send(Update::Art(id, missing.then_some(uri), art));
+                        }
                     });
                 }
             }
@@ -969,7 +995,14 @@ impl Island {
                         *slot = a;
                     }
                 }
-                Update::Art(id, a) if id == self.backend.id => {
+                Update::Art(id, recovered, a) => {
+                    let Some(song) = self.song.as_mut().filter(|t| t.full_id() == id) else {
+                        continue;
+                    };
+                    if let Some(uri) = recovered {
+                        song.cover = Some(uri.clone());
+                        self.backend.remember_cover(uri);
+                    }
                     self.art = a;
                     self.motion.art = 1.;
                 }
@@ -1302,12 +1335,15 @@ impl Island {
             && (74.0..self.artist_end).contains(&x)
             && self.backend.ready
         {
-            if let Some(artist) = self.song.as_ref().and_then(crate::player::primary_artist) {
-                if self.page != Page::Discover {
+            let nested = self.page == Page::Discover;
+            if self
+                .song
+                .as_ref()
+                .is_some_and(|t| self.discover.performers(t, nested))
+            {
+                if !nested {
                     self.discover_back = self.page;
                 }
-                self.discover
-                    .artist(artist.id.clone(), artist.name.clone(), self.backend.api());
                 self.page = Page::Discover;
             }
         } else if let Some(i) = tab_at(x, y) {
@@ -1329,6 +1365,18 @@ impl Island {
                 }
             }
         } else if y >= 194. && self.shown == self.page && self.fade > 0.45 && self.extra > 0.9 {
+            if (discover::ARTIST_X..426.).contains(&x) && self.backend.ready {
+                let track = row(y).and_then(|i| match self.page {
+                    Page::Tracks => self.backend.tracks.get(self.track_at + i),
+                    Page::Queue => self.backend.queue().get(self.queue_at + i),
+                    _ => None,
+                });
+                if track.is_some_and(|t| self.discover.performers(t, false)) {
+                    self.discover_back = self.page;
+                    self.page = Page::Discover;
+                    return false;
+                }
+            }
             match self.page {
                 Page::Wave => {
                     if let Some(i) = wheel_row(y, self.motion.wheel) {
@@ -1608,18 +1656,23 @@ impl Island {
             } else {
                 sub
             };
-            let artist = b.ready
-                && b.message.is_empty()
-                && self.song.as_ref().is_some_and(|t| {
-                    t.artists == sub && crate::player::primary_artist(t).is_some()
-                });
-            if artist {
+            let artist = self
+                .song
+                .as_ref()
+                .filter(|t| b.ready && b.message.is_empty() && t.artists == sub)
+                .and_then(|t| discover::artist_icon(t, None));
+            if let Some(icon) = artist {
                 self.artist_end = (tx + c.width(0, 14., sub)).min(399.) + 19.;
                 let over = (74.0..self.artist_end).contains(&self.mouse.0)
                     && (42.0..64.).contains(&self.mouse.1);
                 let ink = if over { WHITE } else { SOFT };
                 c.text(0, 14., sub, tx, 50., 399. - tx, ink);
-                c.icon("\u{e76c}", self.artist_end - 9., 50., 9., ink);
+                let arrow = if icon == "people" {
+                    "\u{e70d}"
+                } else {
+                    "\u{e76c}"
+                };
+                c.icon(arrow, self.artist_end - 9., 50., 9., ink);
             } else {
                 c.text(0, 14., sub, tx, 50., 418. - tx, SOFT);
             }
@@ -2121,7 +2174,13 @@ impl Island {
                             c.center(1, 13., &(i + 1).to_string(), 24., y, 36., SOFT);
                         }
                     }
-                    let width = if on { 252. } else { 336. };
+                    let artist = track.and_then(|t| discover::artist_icon(t, None));
+                    let reserve = if artist.is_some() { 42. } else { 0. };
+                    if let Some(icon) = artist {
+                        let over = self.mouse.0 >= discover::ARTIST_X;
+                        discover::artist_button(&mut c, icon, y, if over { hover } else { 0. });
+                    }
+                    let width = if on { 252. } else { 336. } - reserve;
                     if let Some(t) = track {
                         c.text(1, 15., &t.title, 72., y - 9., width, WHITE);
                         let time = !on && hover > 0.1;
@@ -2131,7 +2190,7 @@ impl Island {
                             &t.artists,
                             72.,
                             y + 10.,
-                            if time { 276. } else { width },
+                            if time { 276. - reserve } else { width },
                             SOFT,
                         );
                         if time {
@@ -2140,7 +2199,7 @@ impl Island {
                                 0,
                                 13.,
                                 &clock(t.duration_ms as f32 / 1000.),
-                                356.,
+                                356. - reserve,
                                 y + 10.,
                                 56.,
                                 SOFT,
@@ -2158,7 +2217,7 @@ impl Island {
                             } else {
                                 "На паузе"
                             },
-                            332.,
+                            332. - reserve,
                             y,
                             80.,
                             WHITE,
@@ -2340,6 +2399,60 @@ mod tests {
         app.click(33., 214.);
         assert!(app.page == Page::Queue && app.backend.queue_index() == 2);
     }
+
+    #[test]
+    fn artist_choices_do_not_start_or_jump_tracks() {
+        let mut app = Island::with_backend(false, false, Backend::default(), 0.5);
+        let mut songs = tracks();
+        songs[2] = yamusic_core::api::parse_track(&serde_json::json!({
+            "id": 88, "title": "Высота", "artists": [{"id": 1, "name": "Маяк"}, {"id": 2, "name": "Шум"}]
+        })).unwrap();
+        app.backend.test_playlist(songs, 2);
+        app.open = 1.;
+        app.pin = true;
+        let mut img = Pixmap::new(440, 490).unwrap();
+        for (page, x, y) in [
+            (Page::Home, 90., 50.),
+            (Page::Tracks, 397., 356.),
+            (Page::Queue, 397., 356.),
+        ] {
+            app.page = page;
+            for _ in 0..50 {
+                app.tick(0.016, (x, y), Mode::Desktop);
+            }
+            app.paint(&mut img, 1., Mode::Desktop, [false; 2]);
+            app.click(x, y);
+            assert!(app.page == Page::Discover);
+            for _ in 0..50 {
+                app.tick(0.016, (110., 329.), Mode::Desktop);
+            }
+            app.click(110., 329.);
+            app.click(33., 214.);
+            assert!(app.page == Page::Discover);
+            app.click(33., 214.);
+            assert!(app.page == page && app.backend.queue_index() == 2 && !app.backend.playing);
+        }
+    }
+
+    #[test]
+    fn recovered_artwork_only_updates_the_matching_release_and_saved_row() {
+        let mut app = Island::with_backend(false, false, Backend::default(), 0.5);
+        let mut songs = tracks();
+        songs[2].id = "88".into();
+        songs[2].album_id = Some("12".into());
+        app.backend.test_queue(songs, 2);
+        let uri = "music-avatars.music.yandex.net/get-music-content/42/%%";
+        for id in ["88:13", "88:12"] {
+            app.tx
+                .send(Update::Art(id.into(), Some(uri.into()), None))
+                .unwrap();
+            app.tick(0.016, (0., 0.), Mode::Desktop);
+            let expected = (id == "88:12").then_some(uri);
+            assert_eq!(app.song.as_ref().unwrap().cover.as_deref(), expected);
+            assert_eq!(app.backend.queue()[2].cover.as_deref(), expected);
+        }
+    }
+
     #[test]
     fn playlist_modes_animate_and_wave_only_repeats_one_track() {
         let mut app = Island::with_backend(false, false, Backend::default(), 0.5);
@@ -2423,7 +2536,7 @@ mod tests {
         app.paint(&mut img, 1., Mode::Desktop, [false; 2]);
         // Only the current occurrence of «Огни» should carry the playback badge.
         let badge = |y: u32| {
-            (y - 10..y + 10).any(|y| (332..412).any(|x| img.pixel(x, y).unwrap().alpha() > 180))
+            (y - 10..y + 10).any(|y| (290..370).any(|x| img.pixel(x, y).unwrap().alpha() > 180))
         };
         assert!(!badge(260) && badge(356));
         app.scroll(20);

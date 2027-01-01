@@ -76,6 +76,22 @@ pub(super) fn path(key: &str) -> Option<&'static Path> {
             p.quad_to(2., 22.5, 2., 20.);
             p.close();
         }),
+        "people" => icon!(|p| {
+            p.push_circle(8.5, 7., 4.5);
+            p.push_circle(18., 7.5, 3.4);
+            p.move_to(0.8, 19.5);
+            p.cubic_to(0.8, 10.8, 16.2, 10.8, 16.2, 19.5);
+            p.quad_to(16.2, 21.5, 14., 21.5);
+            p.line_to(3., 21.5);
+            p.quad_to(0.8, 21.5, 0.8, 19.5);
+            p.close();
+            p.move_to(15.7, 13.);
+            p.quad_to(23.3, 11.5, 23.3, 18.);
+            p.quad_to(23.3, 20., 21., 20.);
+            p.line_to(18.2, 20.);
+            p.quad_to(18.2, 15.5, 15.7, 13.);
+            p.close();
+        }),
         "\u{e93c}" => icon!(|p| {
             spark(p, 9.5, 13.5, 9.);
             spark(p, 19., 5., 4.5);
@@ -629,6 +645,7 @@ mod tests {
             "repeat-one",
             "search",
             "\u{e77b}",
+            "people",
             "\u{e93c}",
             "\u{e7f5}",
             "\u{e770}",

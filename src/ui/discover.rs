@@ -18,7 +18,7 @@ use yamusic_core::{
 const VISIBLE: usize = 5;
 const TOP: f32 = 266.;
 const STEP: f32 = 42.;
-const ARTIST_X: f32 = 378.;
+pub(super) const ARTIST_X: f32 = 378.;
 const PERSON: &str = "\u{e77b}";
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -27,6 +27,7 @@ enum Page {
     Search,
     Artist,
     Album,
+    Credits,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -49,6 +50,36 @@ impl Tab {
 
 fn numeric(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn artists(track: &Track) -> impl Iterator<Item = &Named> {
+    track
+        .artist_list
+        .iter()
+        .flat_map(|a| std::iter::once(a).chain(&a.decomposed))
+        .filter(|a| !a.various && numeric(&a.id) && !a.name.trim().is_empty())
+}
+
+pub(super) fn artist_icon(track: &Track, current: Option<&str>) -> Option<&'static str> {
+    let mut names = artists(track);
+    let first = names.next()?;
+    if names.any(|a| a.id != first.id) {
+        Some("people")
+    } else {
+        (current != Some(first.id.as_str())).then_some(PERSON)
+    }
+}
+
+pub(super) fn artist_button(c: &mut Canvas, icon: &str, y: f32, hover: f32) {
+    c.pill(383., y - 14., 28., 28., FOG);
+    c.glow(383., y - 14., 28., 28., hover);
+    c.icon(
+        icon,
+        397.,
+        y,
+        if icon == PERSON { 14. } else { 18. } + hover,
+        WHITE,
+    );
 }
 
 fn target(card: &Card) -> Option<(Page, &str)> {
@@ -89,6 +120,7 @@ fn load(api: Api, page: Page, key: &str, tab: Tab) -> Result<Rows, &'static str>
         }
         Page::Artist => api.artist_tracks(key).map(Rows::Tracks),
         Page::Album => api.album(key).map(|(_, tracks)| Rows::Tracks(tracks)),
+        Page::Credits => unreachable!("Performer choices are local"),
     }
     .map_err(|_| "Не удалось загрузить музыку")?;
     match &mut rows {
@@ -140,7 +172,7 @@ impl View {
         match self.page {
             Page::Search => &[Tab::Tracks, Tab::Artists, Tab::Albums],
             Page::Artist => &[Tab::Tracks, Tab::Albums],
-            Page::Album => &[],
+            Page::Album | Page::Credits => &[],
         }
     }
 
@@ -170,14 +202,40 @@ impl View {
         self.panel_mut().job = background(move || load(api, page, &key, tab));
     }
 
-    fn artist<'a>(&self, track: &'a Track) -> Option<&'a Named> {
-        track
-            .artist_list
-            .iter()
-            .flat_map(|a| std::iter::once(a).chain(&a.decomposed))
-            .find(|a| {
-                !a.various && numeric(&a.id) && (self.page != Page::Artist || a.id != self.key)
+    fn artist_id(&self) -> Option<&str> {
+        (self.page == Page::Artist).then_some(&self.key)
+    }
+
+    fn performers(track: &Track) -> Option<Self> {
+        let mut names = artists(track);
+        let first = names.next()?;
+        if !names.any(|a| a.id != first.id) {
+            return Some(Self {
+                page: Page::Artist,
+                key: first.id.clone(),
+                title: first.name.clone(),
+                ..Self::default()
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        let cards = artists(track)
+            .filter(|a| seen.insert(&a.id))
+            .map(|a| Card {
+                title: a.name.clone(),
+                target: yamusic_core::api::target::artist(&a.id),
+                covers: a.cover.iter().cloned().collect(),
+                ..Card::default()
             })
+            .collect();
+        let mut view = Self {
+            page: Page::Credits,
+            key: track.id.clone(),
+            title: track.title.clone(),
+            tab: Tab::Artists,
+            ..Self::default()
+        };
+        view.panel_mut().rows = Rows::Cards(cards);
+        Some(view)
     }
 
     fn source(&self, first: &Track) -> Source {
@@ -185,6 +243,7 @@ impl View {
             Page::Search => (ListKind::Tracks, &first.id, format!("Поиск: {}", self.key)),
             Page::Artist => (ListKind::Artist, &self.key, self.title.clone()),
             Page::Album => (ListKind::Album, &self.key, self.title.clone()),
+            Page::Credits => unreachable!("Performer choices have no playable rows"),
         };
         Source::List {
             kind,
@@ -225,13 +284,37 @@ impl Discover {
         self.field.focus();
     }
 
-    pub(super) fn artist(&mut self, id: String, name: String, api: Option<Api>) {
+    pub(super) fn performers(&mut self, track: &Track, nested: bool) -> bool {
+        let Some(view) = View::performers(track) else {
+            return false;
+        };
         self.blur();
-        *self = Self::default();
-        self.view.page = Page::Artist;
-        self.view.key = id;
-        self.view.title = name;
-        self.view.request(api);
+        if nested {
+            self.push(view);
+        } else {
+            *self = Self {
+                view,
+                ..Self::default()
+            };
+        }
+        true
+    }
+
+    fn push(&mut self, view: View) {
+        if view.page == self.view.page && view.key == self.view.key {
+            return;
+        }
+        if self.view.page == Page::Credits
+            && self
+                .history
+                .last()
+                .is_some_and(|prev| prev.page == view.page && prev.key == view.key)
+        {
+            self.view = self.history.pop().unwrap();
+        } else {
+            self.history.push(std::mem::replace(&mut self.view, view));
+        }
+        self.fade = 0.;
     }
 
     pub(super) fn editing(&self) -> bool {
@@ -365,34 +448,30 @@ impl Discover {
             return true;
         };
         let i = panel.at + n;
-        let (page, key, title) = match &panel.rows {
+        let view = match &panel.rows {
             Rows::Tracks(tracks) => {
-                let artist = self.view.artist(&tracks[i]).filter(|_| x >= ARTIST_X);
-                let Some(a) = artist else {
+                let track = &tracks[i];
+                if x < ARTIST_X || artist_icon(track, self.view.artist_id()).is_none() {
                     b.play_catalog(self.view.source(&tracks[0]), tracks, i);
                     return true;
-                };
-                (Page::Artist, a.id.clone(), a.name.clone())
+                }
+                View::performers(track).unwrap()
             }
             Rows::Cards(cards) => {
                 let card = &cards[i];
                 let Some((page, id)) = target(card) else {
                     return true;
                 };
-                (page, id.to_owned(), card.title.clone())
+                View {
+                    page,
+                    key: id.to_owned(),
+                    title: card.title.clone(),
+                    ..View::default()
+                }
             }
             _ => return true,
         };
-        self.history.push(std::mem::replace(
-            &mut self.view,
-            View {
-                page,
-                key,
-                title,
-                ..Default::default()
-            },
-        ));
-        self.fade = 0.;
+        self.push(view);
         true
     }
 
@@ -423,7 +502,9 @@ impl Discover {
         let panel = self.view.panel();
         let count = panel.len();
         let tabs = self.view.tabs();
-        if tabs.is_empty() {
+        if self.view.page == Page::Credits {
+            c.text(0, 14., "Выберите исполнителя", 61., 249., 350., SOFT);
+        } else if tabs.is_empty() {
             c.text(0, 14., "Альбом", 61., 249., 120., SOFT);
             if count > 0 {
                 c.text(0, 14., &tracks_word(count as u64), 132., 249., 280., SOFT);
@@ -517,12 +598,22 @@ impl Discover {
                     if !card.year.is_empty() {
                         c.center(0, 12., &card.year, 282., y, 102., SOFT);
                     }
-                    c.icon("\u{e76c}", 398. + hover, y, 13., SOFT);
+                    let current = self.view.page == Page::Credits
+                        && self.history.last().is_some_and(|prev| {
+                            target(card).is_some_and(|(_, id)| prev.artist_id() == Some(id))
+                        });
+                    c.icon(
+                        if current { "\u{e73e}" } else { "\u{e76c}" },
+                        398. + hover,
+                        y,
+                        13.,
+                        SOFT,
+                    );
                 }
                 Rows::Tracks(tracks) => {
                     let t = &tracks[i];
-                    let artist = self.view.artist(t).is_some();
-                    let end = if artist { 370. } else { 410. };
+                    let artist = artist_icon(t, self.view.artist_id());
+                    let end = if artist.is_some() { 370. } else { 410. };
                     let width = end - 70. - if on { 26. } else { 0. };
                     c.text(1, 14., &t.title, 70., y - 8., width, WHITE);
                     let time = !on && hover > 0.1 && t.duration_ms > 0;
@@ -557,10 +648,8 @@ impl Discover {
                         );
                         c.opacity = opacity;
                     }
-                    if artist {
-                        c.pill(383., y - 14., 28., 28., FOG);
-                        c.glow(383., y - 14., 28., 28., self.artists[n]);
-                        c.icon(PERSON, 397., y, 14. + self.artists[n], WHITE);
+                    if let Some(icon) = artist {
+                        artist_button(c, icon, y, self.artists[n]);
                     }
                 }
                 _ => unreachable!(),
@@ -640,7 +729,11 @@ mod tests {
         let mut d = Discover::default();
         d.view.panel_mut().rows = cards("artist");
         d.click(100., 287., &mut b);
-        d.artist("8".into(), "Артист".into(), None);
+        let solo = yamusic_core::api::parse_track(&serde_json::json!({
+            "id": 9, "title": "Песня", "artists": [{"id": 8, "name": "Артист"}]
+        }))
+        .unwrap();
+        assert!(d.performers(&solo, false));
         let (tx, rx) = channel();
         d.view.panel_mut().job = Some(rx);
         d.click(320., 249., &mut b);
@@ -655,5 +748,38 @@ mod tests {
             Rows::Failed("Ошибка загрузки треков")
         ));
         assert!(!d.click(34., 215., &mut b));
+    }
+
+    #[test]
+    fn collaborations_keep_each_artist_once_and_restore_origin() {
+        let song = yamusic_core::api::parse_track(&serde_json::json!({
+            "id": 9, "title": "Свет", "artists": [
+                {"id": 2, "name": "Дуэт", "decomposed": [" & ", {"id": 3, "name": "Маяк"}]},
+                {"id": 3, "name": "Маяк"}, {"id": 4, "name": "Ветер"},
+                {"id": "", "name": "Другой"}, {"id": 7, "name": "Сборник", "various": true}
+            ]
+        }))
+        .unwrap();
+        let mut b = Backend::default();
+        b.ready = true;
+        for page in [Page::Search, Page::Album, Page::Artist] {
+            let mut d = Discover::default();
+            d.view.page = page;
+            d.view.key = "2".into();
+            d.view.panel_mut().rows = Rows::Tracks(vec![song.clone(); 8]);
+            d.scroll(-2);
+            d.click(397., 287., &mut b);
+            assert!(d.view.page == Page::Credits && d.view.panel().len() == 3);
+            d.click(110., 371., &mut b);
+            assert!(d.view.page == Page::Artist && d.view.key == "4");
+            assert!(d.click(34., 215., &mut b));
+            assert!(d.view.page == Page::Credits);
+            if page == Page::Artist {
+                d.click(110., 287., &mut b);
+            } else {
+                assert!(d.click(34., 215., &mut b));
+            }
+            assert!(d.view.page == page && d.view.panel().at == 2 && d.history.is_empty());
+        }
     }
 }

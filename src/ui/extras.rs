@@ -73,8 +73,8 @@ impl Extras {
         ease(&mut self.stretch, self.karaoke, dt);
         if (self.karaoke || self.view != View::Meter) && self.id != b.id {
             if let Some(track) = b.track() {
-                self.id = track.id;
-                self.title = track.title;
+                self.id.clone_from(&track.id);
+                self.title.clone_from(&track.title);
             } else {
                 self.id.clear();
                 self.title.clear();
